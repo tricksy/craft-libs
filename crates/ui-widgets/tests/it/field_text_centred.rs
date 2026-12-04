@@ -39,3 +39,31 @@ fn a_single_line_is_centred_in_its_control() {
         assert!((above - below).abs() < above.min(below), "{name}: {above} above the text, {below} below it");
     }
 }
+
+/// The first line of a multi-line field starts at its top, inset from its edges more than a single-line field's text is
+/// from its own left edge, not on the field's centre line. Guards against a multi-line text that took a single line's
+/// centred placement and sat in the middle of the box, and a multi-line field with a single line's side padding only.
+#[trial]
+fn a_multi_line_field_starts_at_its_top() {
+    let boxes: Rc<RefCell<Vec<(&'static str, egui::Rect)>>> = Rc::default();
+    let b = boxes.clone();
+    let mut fixture = Fixture::new(move |ui| {
+        let mut v = b.borrow_mut();
+        v.clear();
+        let mut one = String::from("Hamburg");
+        v.push(("single", TextField::new("T", Bind::bound(&mut one)).show(ui).response.rect));
+        let mut notes = String::from("Hamburg");
+        v.push(("multi", TextField::new("N", Bind::bound(&mut notes)).lines(3).show(ui).response.rect));
+    });
+    fixture.settle();
+    fixture.idle(3);
+    let boxes = boxes.borrow();
+    let text_in = |r: &egui::Rect| fixture.texts().iter().find(|text| r.contains_rect(text.rect)).expect("the field paints its text").rect;
+    let (single, multi) = (boxes[0].1, boxes[1].1);
+    let (single_text, multi_text) = (text_in(&single), text_in(&multi));
+    let (above, below) = (multi_text.top() - multi.top(), multi.bottom() - multi_text.bottom());
+    assert!(above > 0.0 && above < below / 2.0, "the line starts near the top: {above} above it, {below} below it");
+    let (single_side, multi_side) = (single_text.left() - single.left(), multi_text.left() - multi.left());
+    assert!(multi_side > single_side, "a multi-line field is inset further: {multi_side} against {single_side}");
+    assert!(multi.height() > 2.0 * single.height(), "three lines are taller than two single lines: {multi:?} against {single:?}");
+}
