@@ -103,6 +103,15 @@ impl FieldStyle {
         self
     }
 
+    /// The style of a multi-line field: twice a control's side padding at each side, so its lines sit inside the box
+    /// with room around them, as a page's do, rather than against its edges.
+    #[must_use]
+    pub fn multiline(mut self, cx: &StyleCx<'_>) -> FieldStyle {
+        let pad = cx.control().pad_x;
+        self.metrics = self.metrics.padding(Insets::horizontal(2.0 * pad));
+        self
+    }
+
     /// The width of a field that holds `chars` characters: `chars` times the width of a `0` in the body face (CSS's
     /// `ch`), plus the field's padding on both sides. [`held_at`](Self::held_at) takes it as the field's length.
     pub fn chars_width(cx: &StyleCx<'_>, chars: u16) -> f32 {

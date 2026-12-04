@@ -99,6 +99,10 @@ pub struct TextField<'a, C: Codec + Clone + 'static = PlainText> {
     face: TypeRole,
     reports_empty_backspace: bool,
     empty_backspace: bool,
+    /// The field shows more than one line ([`lines`](Self::lines)): its text is inset further from its sides, as a
+    /// page's is.
+    #[style_key]
+    multiline: bool,
 }
 
 impl<'a> TextField<'a, PlainText> {
@@ -152,6 +156,7 @@ impl<'a, C: Codec + Clone + 'static> TextField<'a, C> {
             width_chars: None,
             reports_empty_backspace: false,
             empty_backspace: false,
+            multiline: false,
         }
         .label(label)
     }
@@ -247,6 +252,7 @@ impl<'a, C: Codec + Clone + 'static> TextField<'a, C> {
     #[must_use]
     pub fn lines(mut self, lines: usize) -> Self {
         self.options.lines = Some(lines);
+        self.multiline = self.options.multiline();
         self
     }
 
@@ -444,6 +450,9 @@ impl<C: Codec + Clone + 'static> Component for TextField<'_, C> {
             FieldLook::Quiet => style.surface = cx.quiet_field(),
             FieldLook::Inline => style.surface = cx.inline_field(),
             _ => {}
+        }
+        if key.multiline {
+            style = style.multiline(cx);
         }
         style
     }
