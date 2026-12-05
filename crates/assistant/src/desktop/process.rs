@@ -1,0 +1,642 @@
+//! Desktop child process for the assistant. The UI queues writes and receives complete records.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, BufRead as _, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tempfile::NamedTempFile;
+
+use super::protocol::{self, Model};
+use super::{App, LaunchPolicy};
+use crate::Translate;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+pub enum StartError {
+    MissingClaude,
+    MissingBridge,
+    TokenFile,
+    WorkingDirectory,
+    Launch(io::Error),
+}
+
+pub(super) struct Redactions(Vec<String>, Translate);
+
+impl Redactions {
+    pub(super) fn new(translate: Translate) -> Self {
+        Self(Vec::new(), translate)
+    }
+
+    fn from_token_file(path: &Path, translate: Translate) -> Result<Self, StartError> {
+        let token = std::fs::read_to_string(path).map_err(|_| StartError::TokenFile)?;
+        let mut redactions = Self::new(translate);
+        let token = token.trim();
+        redactions.add(token);
+        redactions.add(&token.to_ascii_lowercase());
+        redactions.add(&path.to_string_lossy());
+        if let Ok(path) = path.canonicalize() {
+            redactions.add(&path.to_string_lossy());
+        }
+        Ok(redactions)
+    }
+
+    fn add(&mut self, value: &str) {
+        if value.is_empty() || self.0.iter().any(|old| old == value) {
+            return;
+        }
+        self.0.push(value.to_owned());
+        if let Ok(encoded) = serde_json::to_string(value)
+            && let Some(escaped) = encoded.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            && escaped != value
+        {
+            self.0.push(escaped.to_owned());
+        }
+    }
+
+    pub(super) fn redact(&self, text: &mut String) {
+        for secret in &self.0 {
+            if text.contains(secret) {
+                *text = text.replace(secret, (self.1)("[redacted]"));
+            }
+        }
+    }
+
+    pub(super) fn permits_session_id(&self, id: &str) -> bool {
+        !self.0.iter().any(|secret| id.contains(secret))
+    }
+}
+
+pub(super) enum Output {
+    Stdout(String),
+    Stderr(String),
+    ReaderClosed,
+    /// A line could not be written. `submission` is true when that line was the person's message, so it never
+    /// reached Claude; a failed permission answer, interrupt or clean-up line says nothing about any message.
+    WriteFailed {
+        error: io::Error,
+        submission: bool,
+    },
+}
+
+pub(super) struct Process {
+    pub port: u16,
+    pub model: Model,
+    pub has_design_skills: bool,
+    child: Child,
+    stdin: Sender<String>,
+    output: Receiver<Output>,
+    reader_count: usize,
+    exited: Option<(ExitStatus, Instant)>,
+    _private_mcp_config: Option<NamedTempFile>,
+}
+
+pub(super) struct Launch<'a> {
+    pub port: u16,
+    pub token_file: &'a Path,
+    pub directory: Option<&'a Path>,
+    pub resume: Option<&'a str>,
+    pub model: Model,
+}
+
+impl Process {
+    pub(super) fn start<A: App>(launch: Launch<'_>, knowledge: &A::Knowledge, ctx: &egui::Context) -> Result<(Self, Redactions), StartError> {
+        let claude = find_claude().ok_or(StartError::MissingClaude)?;
+        let exe = std::env::current_exe().map_err(StartError::Launch)?;
+        let cli = sibling_cli(&exe, A::LAUNCH.cli_name)?;
+        let absolute_token_file = std::path::absolute(launch.token_file).map_err(|_| StartError::TokenFile)?;
+        let mut redactions = Redactions::from_token_file(&absolute_token_file, A::TEXT.translate)?;
+        let directory = launch.directory.ok_or(StartError::WorkingDirectory)?;
+        std::fs::create_dir_all(directory).map_err(|_| StartError::WorkingDirectory)?;
+        let plugin = A::plugin_folder(&exe);
+        cli.to_str().ok_or(StartError::MissingBridge)?;
+        absolute_token_file.to_str().ok_or(StartError::TokenFile)?;
+        let servers = A::extra_servers(&cli, plugin.as_deref(), knowledge)?;
+        let config = mcp_config(&cli, &absolute_token_file, launch.port, A::LAUNCH.server_name, servers, &mut redactions)?;
+
+        let mut command = Command::new(claude);
+        command.args(arguments(&launch, &A::LAUNCH, &A::allowed_tools(knowledge), plugin.as_deref(), config.argument())).current_dir(directory);
+        let mut process =
+            Self::spawn(command, launch.port, launch.model, plugin.is_some(), A::LAUNCH.removed_environment, ctx).map_err(StartError::Launch)?;
+        if let McpConfig::Private(file) = config {
+            process._private_mcp_config = Some(file);
+        }
+        Ok((process, redactions))
+    }
+
+    pub(super) fn classify(directory: Option<&Path>, text: &str, policy: &LaunchPolicy, ctx: &egui::Context) -> Result<Self, StartError> {
+        let claude = find_claude().ok_or(StartError::MissingClaude)?;
+        let directory = directory.ok_or(StartError::WorkingDirectory)?;
+        std::fs::create_dir_all(directory).map_err(|_| StartError::WorkingDirectory)?;
+        let mut command = Command::new(claude);
+        command
+            .args([
+                "-p",
+                "--model",
+                Model::Haiku.alias(),
+                "--tools",
+                "",
+                "--disallowedTools",
+                "mcp__*",
+                "--strict-mcp-config",
+                "--mcp-config",
+                r#"{"mcpServers":{}}"#,
+                "--setting-sources",
+                "",
+                "--disable-slash-commands",
+                "--no-session-persistence",
+                "--max-turns",
+                "1",
+                "--system-prompt",
+                policy.classifier_prompt,
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ])
+            .env("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "1")
+            .current_dir(directory);
+        let process = Self::spawn(command, 0, Model::Haiku, false, policy.removed_environment, ctx).map_err(StartError::Launch)?;
+        if !process.send(&protocol::user(text)) {
+            return Err(StartError::Launch(missing_pipe()));
+        }
+        Ok(process)
+    }
+
+    fn spawn(
+        mut command: Command,
+        port: u16,
+        model: Model,
+        has_design_skills: bool,
+        removed_environment: &[&str],
+        ctx: &egui::Context,
+    ) -> io::Result<Self> {
+        for name in removed_environment {
+            command.env_remove(name);
+        }
+        let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+
+        let (stdin, input) = mpsc::channel();
+        let (send, output) = mpsc::channel();
+        let mut process = Self { port, model, has_design_skills, child, stdin, output, reader_count: 2, exited: None, _private_mcp_config: None };
+        process.connect_pipes(input, &send, ctx)?;
+        Ok(process)
+    }
+
+    fn connect_pipes(&mut self, input: Receiver<String>, output: &Sender<Output>, ctx: &egui::Context) -> io::Result<()> {
+        let stdin = self.child.stdin.take().ok_or_else(missing_pipe)?;
+        let stdout = self.child.stdout.take().ok_or_else(missing_pipe)?;
+        let stderr = self.child.stderr.take().ok_or_else(missing_pipe)?;
+        spawn_reader(stdout, Output::Stdout, output.clone(), ctx.clone())?;
+        spawn_reader(stderr, Output::Stderr, output.clone(), ctx.clone())?;
+        let (output, ctx) = (output.clone(), ctx.clone());
+        thread::Builder::new().name("assistant-stdin".into()).spawn(move || write_lines(stdin, input, &output, &ctx))?;
+        Ok(())
+    }
+
+    /// A child that echoes every message back, standing in for Claude Code in tests.
+    #[cfg(all(test, unix))]
+    pub(super) fn echo(ctx: &egui::Context) -> io::Result<Self> {
+        Self::spawn(Command::new("cat"), 0, Model::Sonnet, false, &[], ctx)
+    }
+
+    pub(super) fn send(&self, message: &Value) -> bool {
+        self.stdin.send(message.to_string()).is_ok()
+    }
+
+    pub(super) fn drain(&mut self, mut handle: impl FnMut(Output)) {
+        for output in self.output.try_iter() {
+            match output {
+                Output::ReaderClosed => self.reader_count -= 1,
+                Output::WriteFailed { .. } => {
+                    // Stdin is unusable. Finish collecting the child's status and stderr.
+                    let _ = self.child.kill();
+                    handle(output);
+                }
+                _ => handle(output),
+            }
+        }
+    }
+
+    pub(super) fn exit(&mut self, ctx: &egui::Context) -> io::Result<Option<ExitStatus>> {
+        if self.exited.is_none() {
+            self.exited = self.child.try_wait()?.map(|status| (status, Instant::now()));
+        }
+        if let Some((status, since)) = self.exited
+            && (self.reader_count == 0 || since.elapsed() >= PIPE_DRAIN_TIMEOUT)
+        {
+            return Ok(Some(status));
+        }
+        // A subprocess can inherit a pipe. Poll the process itself in case it dies without EOF.
+        ctx.request_repaint_after(POLL_INTERVAL);
+        Ok(None)
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn missing_pipe() -> io::Error {
+    io::Error::other("child pipe unavailable")
+}
+
+fn spawn_reader(reader: impl io::Read + Send + 'static, output: fn(String) -> Output, sender: Sender<Output>, ctx: egui::Context) -> io::Result<()> {
+    thread::Builder::new().name("assistant-output".into()).spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut line = Vec::new();
+        while let Ok(1..) = reader.read_until(b'\n', &mut line) {
+            if let Ok(text) = std::str::from_utf8(&line)
+                && !notify(&sender, output(text.trim_end_matches(['\r', '\n']).to_owned()), &ctx)
+            {
+                return;
+            }
+            line.clear();
+        }
+        notify(&sender, Output::ReaderClosed, &ctx);
+    })?;
+    Ok(())
+}
+
+fn write_lines(mut stdin: impl Write, input: Receiver<String>, output: &Sender<Output>, ctx: &egui::Context) {
+    for line in input {
+        if let Err(err) = writeln!(stdin, "{line}").and_then(|()| stdin.flush()) {
+            let submission = serde_json::from_str::<Value>(&line).is_ok_and(|value| value["type"] == "user");
+            notify(output, Output::WriteFailed { error: err, submission }, ctx);
+            break;
+        }
+    }
+}
+
+fn notify(sender: &Sender<Output>, output: Output, ctx: &egui::Context) -> bool {
+    if sender.send(output).is_err() {
+        return false;
+    }
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    true
+}
+
+#[derive(Deserialize)]
+struct ClaudeConfig {
+    #[serde(default, rename = "mcpServers")]
+    servers: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StdioServer {
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    transport: Option<String>,
+    command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    env: BTreeMap<String, String>,
+}
+
+pub fn configured_stdio_server(name: &str, config_dir: Option<&Path>, home: Option<&Path>) -> Option<McpServer> {
+    let files = match config_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        Some(dir) => [dir.join(".claude.json"), dir.join("settings.json")],
+        None => {
+            let home = home?;
+            [home.join(".claude.json"), home.join(".claude").join("settings.json")]
+        }
+    };
+    let entry = files.into_iter().find_map(|file| {
+        let file = File::open(file).ok()?;
+        let mut config: ClaudeConfig = serde_json::from_reader(BufReader::new(file)).ok()?;
+        config.servers.remove(name).filter(|entry| !entry.is_null())
+    })?;
+    let server: StdioServer = serde_json::from_value(entry).ok()?;
+    if server.command.trim().is_empty() || !matches!(server.transport.as_deref(), None | Some("stdio")) {
+        return None;
+    }
+    let redactions = server.args.iter().chain(server.env.values()).cloned().collect();
+    Some(McpServer { name: name.to_owned(), entry: serde_json::to_value(server).ok()?, private: true, redactions })
+}
+
+enum McpConfig {
+    Inline(String),
+    Private(NamedTempFile),
+}
+
+impl McpConfig {
+    fn argument(&self) -> &OsStr {
+        match self {
+            Self::Inline(json) => OsStr::new(json),
+            Self::Private(file) => file.path().as_os_str(),
+        }
+    }
+}
+
+/// An additional app-supplied MCP server. Sensitive entries go in a private file.
+pub struct McpServer {
+    pub name: String,
+    pub entry: Value,
+    pub private: bool,
+    pub redactions: Vec<String>,
+}
+
+fn mcp_config(
+    cli: &Path,
+    token_file: &Path,
+    port: u16,
+    name: &str,
+    servers: Vec<McpServer>,
+    redactions: &mut Redactions,
+) -> Result<McpConfig, StartError> {
+    let cli = cli.to_str().ok_or(StartError::MissingBridge)?;
+    let token_file = token_file.to_str().ok_or(StartError::TokenFile)?;
+    let mut config = json!({
+        "mcpServers": {
+            name: {"command": cli, "args": ["mcp", "--bridge", port.to_string(), "--control-token-file", token_file]}
+        }
+    });
+    let private = servers.iter().any(|server| server.private);
+    let mut deferred = Vec::new();
+    for server in servers {
+        config["mcpServers"][server.name] = server.entry;
+        if server.private {
+            deferred.extend(server.redactions);
+        } else {
+            for value in server.redactions {
+                redactions.add(&value);
+            }
+        }
+    }
+    if !private {
+        return Ok(McpConfig::Inline(config.to_string()));
+    }
+    let mut file = tempfile::Builder::new().prefix("studio-mcp-").suffix(".json").tempfile().map_err(StartError::Launch)?;
+    serde_json::to_writer(file.as_file_mut(), &config).map_err(|err| StartError::Launch(err.into()))?;
+    redactions.add(&file.path().to_string_lossy());
+    for value in deferred {
+        redactions.add(&value);
+    }
+    Ok(McpConfig::Private(file))
+}
+
+fn arguments(launch: &Launch<'_>, policy: &LaunchPolicy, allowed: &str, plugin: Option<&Path>, config: &OsStr) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "-p",
+        "--model",
+        launch.model.alias(),
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--permission-prompt-tool",
+        "stdio",
+        "--permission-mode",
+        "default",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(config.to_owned());
+    args.extend(
+        ["--settings", policy.control_settings, "--allowedTools", allowed, "--append-system-prompt", policy.system_prompt]
+            .into_iter()
+            .map(OsString::from),
+    );
+    if let Some(plugin) = plugin {
+        args.extend([OsString::from("--plugin-dir"), plugin.as_os_str().to_owned()]);
+    }
+    if let Some(session) = launch.resume.filter(|session| !session.is_empty()) {
+        args.extend([OsString::from("--resume"), OsString::from(session)]);
+    }
+    args
+}
+
+/// Find the app's packaged CLI beside its desktop executable.
+pub fn sibling_cli(exe: &Path, name: &str) -> Result<PathBuf, StartError> {
+    let cli = exe.with_file_name(executable_name(name));
+    if !is_executable(&cli) {
+        return Err(StartError::MissingBridge);
+    }
+    Ok(cli)
+}
+
+/// One separate, short-lived Claude Code job. The app supplies its arguments and capabilities.
+pub struct ClaudeJob(Process);
+
+#[derive(Clone, Copy)]
+pub enum JobEvent {
+    Result { success: bool },
+    WriteFailed,
+}
+
+impl ClaudeJob {
+    pub fn start(command: Command, removed_environment: &[&str], input: &str, ctx: &egui::Context) -> Result<Self, StartError> {
+        let process = Process::spawn(command, 0, Model::Haiku, false, removed_environment, ctx).map_err(StartError::Launch)?;
+        if !process.send(&protocol::user(input)) {
+            return Err(StartError::Launch(missing_pipe()));
+        }
+        Ok(Self(process))
+    }
+
+    pub fn drain(&mut self, mut handle: impl FnMut(JobEvent)) {
+        self.0.drain(|output| match output {
+            Output::Stdout(line) => {
+                for event in protocol::parse(&line) {
+                    if let protocol::Event::Result { error, .. } = event {
+                        handle(JobEvent::Result { success: error.is_none() });
+                    }
+                }
+            }
+            Output::WriteFailed { .. } => handle(JobEvent::WriteFailed),
+            Output::Stderr(_) | Output::ReaderClosed => {}
+        });
+    }
+
+    pub fn exit(&mut self, ctx: &egui::Context) -> io::Result<Option<ExitStatus>> {
+        self.0.exit(ctx)
+    }
+}
+
+/// Launch arguments for tests. A private MCP configuration file named in the arguments lives as
+/// long as this value, as it does for the child process in production.
+#[cfg(feature = "test-support")]
+pub struct TestLaunch {
+    args: Vec<OsString>,
+    _config: McpConfig,
+}
+
+#[cfg(feature = "test-support")]
+impl std::ops::Deref for TestLaunch {
+    type Target = [OsString];
+
+    fn deref(&self) -> &[OsString] {
+        &self.args
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub fn test_launch_arguments<A: App>(
+    port: u16,
+    token_file: &Path,
+    cli: &Path,
+    plugin: Option<&Path>,
+    knowledge: &A::Knowledge,
+) -> Result<TestLaunch, StartError> {
+    let launch = Launch { port, token_file, directory: None, resume: None, model: Model::Sonnet };
+    let servers = A::extra_servers(cli, plugin, knowledge)?;
+    let mut redactions = Redactions::new(A::TEXT.translate);
+    let config = mcp_config(cli, token_file, port, A::LAUNCH.server_name, servers, &mut redactions)?;
+    let args = arguments(&launch, &A::LAUNCH, &A::allowed_tools(knowledge), plugin, config.argument());
+    Ok(TestLaunch { args, _config: config })
+}
+
+fn executable_name(base: &str) -> OsString {
+    let mut name = OsString::from(base);
+    name.push(std::env::consts::EXE_SUFFIX);
+    name
+}
+
+pub fn find_claude() -> Option<PathBuf> {
+    find_cli("claude")
+}
+
+pub(super) fn find_cli(base: &str) -> Option<PathBuf> {
+    let name = executable_name(base);
+    let path = std::env::var_os("PATH");
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    path.as_deref()
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(home.map(|home| PathBuf::from(home).join(".local").join("bin")))
+        .chain([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")])
+        .map(|dir| dir.join(&name))
+        .filter_map(|path| std::path::absolute(path).ok())
+        .find(|path| is_executable(path))
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    metadata.is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixtures::Fixture;
+    use super::*;
+
+    #[test]
+    fn launch_args_use_the_live_bridge_and_only_resume_a_saved_session() -> Result<(), &'static str> {
+        let cli = Path::new("/editor/with spaces/photocraft-cli");
+        let token_file = Path::new("/settings/agent-control.token");
+        for resume in [None, Some("prior-conversation")] {
+            let launch = Launch { port: 49324, token_file, directory: None, resume, model: Model::Opus };
+            let config = mcp_config(cli, token_file, launch.port, "ai-cursor-studio", Vec::new(), &mut Redactions::new(|s| s))
+                .map_err(|_| "could not build config")?;
+            let args = arguments(&launch, &<Fixture as App>::LAUNCH, "Skill,Agent,Task", None, config.argument());
+            let value_of = |flag: &str| args.windows(2).find(|pair| pair[0] == flag).and_then(|pair| pair[1].to_str());
+            assert_eq!(value_of("--resume"), resume);
+            assert_eq!(value_of("--model"), Some("opus"));
+            let config: Value = serde_json::from_str(value_of("--mcp-config").ok_or("no MCP config")?).map_err(|_| "invalid MCP config")?;
+            let server = &config["mcpServers"]["ai-cursor-studio"];
+            assert_eq!(server["command"].as_str(), cli.to_str());
+            assert_eq!(server["args"][2], "49324");
+            assert_eq!(server["args"][4].as_str(), token_file.to_str());
+            assert!(!args.iter().any(|arg| arg.to_string_lossy().contains("example-token-content")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn global_ccc_stdio_entry_is_the_only_import_and_uses_a_private_config_file() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let alternate = tempfile::tempdir()?;
+        let config_file = alternate.path().join(".claude.json");
+        std::fs::write(home.path().join(".claude.json"), r#"{"mcpServers":{"ccc_db":{"command":"use-home"}}}"#)?;
+        let server = json!({"type":"stdio", "command":"example", "args":["argument-placeholder"], "env":{"TOKEN":"secret-placeholder"}});
+        let profile = json!({
+            "env": {"SHOULD_NOT_COPY": "global-placeholder"},
+            "mcpServers":{"ccc_db":server, "other-service":{"command":"no"}},
+            "projects":{"some-project":{"mcpServers":{"ccc_db":{"command":"project"}}}}
+        });
+        std::fs::write(&config_file, profile.to_string())?;
+
+        let global = configured_stdio_server("ccc_db", None, Some(home.path())).ok_or("missing home profile")?;
+        assert_eq!(global.entry["command"], "use-home");
+        let ccc = configured_stdio_server("ccc_db", Some(alternate.path()), Some(home.path())).ok_or("missing alternate profile")?;
+        assert_eq!(ccc.entry["command"], "example");
+        let token_file = Path::new("/editor/control.token");
+        let launch = Launch { port: 49324, token_file, directory: None, resume: None, model: Model::Opus };
+        let mut redactions = Redactions::new(|s| s);
+        let config = mcp_config(Path::new("/editor/photocraft-cli"), token_file, launch.port, "ai-cursor-studio", vec![ccc], &mut redactions)
+            .map_err(|_| "could not build config")?;
+        let McpConfig::Private(file) = &config else { return Err("sensitive config must be private".into()) };
+        let path = file.path().to_owned();
+        let args = arguments(&launch, &<Fixture as App>::LAUNCH, "Skill,Agent,Task", None, config.argument());
+        assert_eq!(args.windows(2).find(|pair| pair[0] == "--mcp-config").map(|pair| pair[1].as_os_str()), Some(path.as_os_str()));
+        assert!(!args.iter().any(|arg| arg.to_string_lossy().contains("placeholder")));
+        let contents: Value = serde_json::from_reader(std::fs::File::open(&path)?)?;
+        assert_eq!(contents["mcpServers"]["ccc_db"], server);
+        assert_eq!(contents["mcpServers"]["ai-cursor-studio"]["args"][2], "49324");
+        assert_eq!(contents["mcpServers"].as_object().map(|servers| servers.len()), Some(2));
+        assert!(contents.get("env").is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+        }
+        let mut diagnostic = "argument-placeholder secret-placeholder".to_owned();
+        redactions.redact(&mut diagnostic);
+        assert!(!diagnostic.contains("placeholder"));
+        drop(config);
+        assert!(!path.exists());
+
+        std::fs::write(config_file, r#"{"mcpServers":{"ccc_db":{"type":"http","command":"no","url":"https://example.test"}}}"#)?;
+        assert!(configured_stdio_server("ccc_db", Some(alternate.path()), Some(home.path())).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn transcript_redacts_paths_in_text_and_json() {
+        let mut guard = Redactions::new(|s| s);
+        guard.add(r#"C:\example\bridge.token"#);
+        guard.add("example-token-content");
+        let mut rendered = r#"C:\\example\\bridge.token: example-token-content"#.to_owned();
+        guard.redact(&mut rendered);
+        assert!(!rendered.contains("bridge.token"));
+        assert!(!rendered.contains("example-token-content"));
+    }
+
+    #[test]
+    fn launch_args_allow_skill_and_pass_the_plugin_only_when_found() -> Result<(), &'static str> {
+        let token = Path::new("/settings/agent-control.token");
+        let plugin = Path::new("/editor/Studio App/Resources/assistant-plugin");
+        for folder in [Some(plugin), None] {
+            let launch = Launch { port: 49324, token_file: token, directory: None, resume: None, model: Model::Sonnet };
+            let args = arguments(&launch, &<Fixture as App>::LAUNCH, "Skill,Agent,Task", folder, OsStr::new(r#"{"mcpServers":{}}"#));
+            let value_of = |flag: &str| args.windows(2).find(|pair| pair[0] == flag).and_then(|pair| pair[1].to_str());
+            assert_eq!(value_of("--plugin-dir"), folder.and_then(Path::to_str));
+            assert_eq!(value_of("--allowedTools"), Some("Skill,Agent,Task"));
+        }
+        Ok(())
+    }
+}

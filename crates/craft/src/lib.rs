@@ -461,6 +461,10 @@ pub use craft_zip as zip;
 #[cfg(feature = "ui")]
 pub use egui;
 
+/// The editor assistant conversation pane and its host integration.
+#[cfg(feature = "assistant")]
+pub use craft_assistant as assistant;
+
 /// The types an app imports first: the host handle, a dialog stack, the dialog outcome and the theme
 /// tokens.
 pub mod prelude {

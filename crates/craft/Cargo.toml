@@ -19,6 +19,7 @@ craft-theme = { workspace = true }
 egui = { workspace = true, optional = true }
 toml = { version = "1.1", default-features = false, features = ["std", "parse", "serde"] }
 craft-agent-cursor = { workspace = true, optional = true }
+craft-assistant = { workspace = true, optional = true }
 craft-ai-core = { workspace = true, optional = true }
 craft-atomic = { workspace = true, optional = true }
 craft-audio = { workspace = true, optional = true }
@@ -318,6 +319,7 @@ affinity = ["dep:craft-affinity"]
 affinity-synth = ["affinity", "craft-affinity/synth"]
 
 agent-cursor = ["dep:craft-agent-cursor", "ui"]
+assistant = ["dep:craft-assistant"]
 
 ai = ["dep:craft-ai"]
 ai-local = ["ai", "craft-ai/local"]
