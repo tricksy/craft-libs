@@ -12,6 +12,8 @@ pub use craft_aaf as aaf;
 pub use craft_aep as aep;
 #[cfg(feature = "affinity")]
 pub use craft_affinity as affinity;
+#[cfg(feature = "agent-cursor")]
+pub use craft_agent_cursor as agent_cursor;
 #[cfg(feature = "ai")]
 pub use craft_ai as ai;
 #[cfg(feature = "ai-core")]

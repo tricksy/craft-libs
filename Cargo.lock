@@ -1737,6 +1737,7 @@ dependencies = [
  "craft-aaf",
  "craft-aep",
  "craft-affinity",
+ "craft-agent-cursor",
  "craft-ai",
  "craft-ai-core",
  "craft-android-res",
@@ -1989,6 +1990,14 @@ dependencies = [
  "proptest",
  "ruzstd",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "craft-agent-cursor"
+version = "0.1.0"
+dependencies = [
+ "craft-ui",
+ "egui",
 ]
 
 [[package]]
