@@ -63,6 +63,24 @@ impl<A: App> AssistantState<A> {
     pub fn test_new_canvas(&self) -> bool {
         self.new_canvas
     }
+    pub fn test_connect(&mut self, ctx: &egui::Context, port: u16) -> std::io::Result<()> {
+        #[cfg(not(windows))]
+        let child = std::process::Command::new("cat");
+        #[cfg(windows)]
+        let child = {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/d", "/c", "pause"]);
+            command
+        };
+        self.process = Some(super::Process::spawn(child, port, protocol::Model::Sonnet, None, &[], ctx)?);
+        Ok(())
+    }
+    pub fn test_terminate(&mut self) -> std::io::Result<()> {
+        self.process.as_mut().expect("connected test process").test_terminate()
+    }
+    pub fn test_write_dir(&self) -> Option<&std::path::Path> {
+        self.write_dir.as_deref()
+    }
     pub fn test_has_process(&self) -> bool {
         self.process.is_some()
     }

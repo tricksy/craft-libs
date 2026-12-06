@@ -35,6 +35,7 @@ pub enum Integration {
     Enabled,
     Disabled,
     LauncherOff,
+    UnavailableBecause(&'static str),
 }
 
 pub enum Action {
@@ -56,6 +57,7 @@ pub struct PreferencesSetup {
     pub codex: Auth,
     pub checking: bool,
     pub integration: Integration,
+    checks_codex: bool,
 }
 
 impl PreferencesSetup {
@@ -73,21 +75,23 @@ impl PreferencesSetup {
             _ => {}
         }
 
-        ui.add_space(ui.spacing().item_spacing.y);
-        ui.label(translate("Codex CLI is required for AI image generation."));
-        ui.label(codex_status(self.codex, translate));
-        match self.codex {
-            Auth::Missing => {
-                ui.hyperlink_to(translate("Open Codex CLI Installation Instructions"), CODEX_INSTALL_GUIDE);
+        if self.checks_codex {
+            ui.add_space(ui.spacing().item_spacing.y);
+            ui.label(translate("Codex CLI is required for AI image generation."));
+            ui.label(codex_status(self.codex, translate));
+            match self.codex {
+                Auth::Missing => {
+                    ui.hyperlink_to(translate("Open Codex CLI Installation Instructions"), CODEX_INSTALL_GUIDE);
+                }
+                Auth::SignedOut => {
+                    ui.label(translate("Open a terminal and run codex login."));
+                }
+                _ => {}
             }
-            Auth::SignedOut => {
-                ui.label(translate("Open a terminal and run codex login."));
-            }
-            _ => {}
         }
 
         ui.add_space(ui.spacing().item_spacing.y);
-        if matches!(self.claude, Auth::Missing | Auth::SignedOut) || matches!(self.codex, Auth::Missing | Auth::SignedOut) {
+        if matches!(self.claude, Auth::Missing | Auth::SignedOut) || (self.checks_codex && matches!(self.codex, Auth::Missing | Auth::SignedOut)) {
             ui.label(translate("After installing or signing in, check the status again."));
         }
         let recheck = Button::new(translate("Check CLI Status")).enabled(!self.checking).show(ui).clicked();
@@ -120,6 +124,7 @@ pub(super) struct Setup {
     pub(super) integration: Integration,
     pub(super) action: Option<Action>,
     pub(super) codex: Auth,
+    checks_codex: bool,
     codex_pending: Option<Receiver<Auth>>,
     pub(super) focused: bool,
     login_failed: bool,
@@ -127,6 +132,10 @@ pub(super) struct Setup {
 }
 
 impl Setup {
+    pub(super) fn new(checks_codex: bool) -> Self {
+        Self { checks_codex, ..Self::default() }
+    }
+
     pub(super) fn poll(&mut self, ctx: &egui::Context, preferences_visible: bool, translate: Translate) -> [Option<&'static str>; 2] {
         let focus = ctx.input(|i| i.focused);
         let regained = focus && !self.focused;
@@ -188,7 +197,7 @@ impl Setup {
     }
 
     fn refresh_codex(&mut self, ctx: &egui::Context) {
-        if self.codex_pending.is_none() {
+        if self.checks_codex && self.codex_pending.is_none() {
             self.codex_pending = background(ctx, || check_codex(find_cli("codex")));
             self.codex = if self.codex_pending.is_some() { Auth::Checking } else { Auth::Unknown };
         }
@@ -207,7 +216,13 @@ impl Setup {
     }
 
     pub(super) fn preferences(&self, integration: Integration) -> PreferencesSetup {
-        PreferencesSetup { claude: self.auth, codex: self.codex, checking: self.pending.is_some() || self.codex_pending.is_some(), integration }
+        PreferencesSetup {
+            claude: self.auth,
+            codex: self.codex,
+            checking: self.pending.is_some() || self.codex_pending.is_some(),
+            integration,
+            checks_codex: self.checks_codex,
+        }
     }
 
     pub(super) fn start(&mut self, ctx: &egui::Context) {
@@ -264,6 +279,9 @@ impl Setup {
             }
             Integration::LauncherOff => {
                 ui.label(translate("Turn on AI agents for this app in ArtCraft Launcher."));
+            }
+            Integration::UnavailableBecause(reason) => {
+                ui.label(translate(reason));
             }
             Integration::Unavailable => {
                 ui.label(translate("AI integration could not connect. Check Preferences › AI Integrations."));
@@ -401,4 +419,28 @@ end run
 #[cfg(feature = "test-support")]
 pub fn test_codex_status(executable: Option<PathBuf>) -> Auth {
     check_codex(executable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_without_codex_never_schedule_a_codex_check() {
+        let ctx = egui::Context::default();
+        let mut setup = Setup::new(false);
+        let (_auth, pending) = mpsc::channel();
+        setup.pending = Some(pending);
+
+        setup.start_preferences(&ctx);
+        setup.refresh_preferences(&ctx);
+        assert_eq!(setup.codex, Auth::Unchecked);
+        assert!(setup.codex_pending.is_none());
+        assert!(!setup.preferences(Integration::Enabled).checks_codex);
+
+        setup.codex = Auth::SignedOut;
+        assert_eq!(setup.poll_codex(&ctx, true, |key| key), None);
+        assert_eq!(setup.codex, Auth::SignedOut);
+        assert!(setup.codex_pending.is_none());
+    }
 }

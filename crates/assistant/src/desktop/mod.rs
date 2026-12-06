@@ -2,6 +2,7 @@ mod gates;
 mod history;
 mod host;
 mod markdown;
+mod plugin;
 mod process;
 mod protocol;
 mod question;
@@ -16,7 +17,7 @@ mod fixtures;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
-pub use host::{App, Canvas, GatePolicy, Knowledge, LaunchPolicy, PaneText, Style, TurnEvidence};
+pub use host::{App, Canvas, GatePolicy, Knowledge, LaunchPolicy, NoKnowledge, PaneText, Style, TurnEvidence};
 pub use process::{ClaudeJob, JobEvent, McpServer, StartError, configured_stdio_server, find_claude, sibling_cli};
 #[cfg(feature = "test-support")]
 pub use process::{TestLaunch, test_launch_arguments};
@@ -211,7 +212,7 @@ impl<A: App> Default for AssistantState<A> {
             restart_process: Default::default(),
             retire_child_after_turn: Default::default(),
             initialized: Default::default(),
-            setup: Default::default(),
+            setup: setup::Setup::new(A::SETUP_CHECKS_CODEX),
             load_failed: Default::default(),
             dirty: Default::default(),
             interrupt_id: Default::default(),
@@ -335,6 +336,42 @@ impl<A: App> AssistantState<A> {
         } else {
             self.focus_message = true;
         }
+    }
+
+    /// Update the validated write folder and retire children using the previous one.
+    pub fn set_write_dir(&mut self, ctx: &egui::Context, directory: Option<PathBuf>) {
+        if self.write_dir == directory {
+            return;
+        }
+        self.write_dir = directory;
+        let classified = self.classification.take().is_some();
+        let connected = self.process.take().is_some();
+        if classified || connected {
+            self.restart_process = false;
+            if classified {
+                self.drop_capture();
+            }
+            self.preserve_incomplete_check(ctx);
+            self.end_turn();
+            self.error(ctx, (A::TEXT.translate)("The assistant disconnected because the agent connection changed.").to_string());
+            self.save(ctx);
+        }
+    }
+
+    /// Identifies the running child connected to this control bridge.
+    pub fn connection_id(&self, bridge: Option<Bridge>) -> Option<u32> {
+        let process = self.process.as_ref().filter(|process| bridge.is_some_and(|bridge| bridge.port == process.port))?;
+        process.connection_id()
+    }
+
+    /// Checks the child again before releasing work held for this connection.
+    pub fn refresh_connection_id(&mut self, bridge: Option<Bridge>) -> Option<u32> {
+        let process = self.process.as_mut().filter(|process| bridge.is_some_and(|bridge| bridge.port == process.port))?;
+        process.refresh_connection_id()
+    }
+
+    pub fn has_write_directory(&self) -> bool {
+        self.write_dir.is_some()
     }
 
     fn token_file(&self, bridge: Bridge) -> Option<&Path> {
@@ -1100,6 +1137,32 @@ mod tests {
                 "the person sees the step was refused"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_write_directory_retires_the_child_and_classifier() {
+        let ctx = egui::Context::default();
+        let old = std::path::PathBuf::from("old");
+        let next = std::path::PathBuf::from("next");
+        let mut state = AssistantState {
+            write_dir: Some(old.clone()),
+            process: Some(Process::echo(&ctx).unwrap()),
+            classification: Some(super::Classification {
+                process: Process::echo(&ctx).unwrap(),
+                bridge: super::Bridge { port: 0, launch_flags: false },
+                submission: super::Submission { text: "new turn".into(), new_canvas: false },
+                started: std::time::Instant::now(),
+            }),
+            turn: Turn::Classifying,
+            ..AssistantState::default()
+        };
+        state.set_write_dir(&ctx, Some(old));
+        assert!(state.process.is_some() && state.classification.is_some());
+        state.set_write_dir(&ctx, Some(next.clone()));
+        assert_eq!(state.write_dir, Some(next));
+        assert!(state.process.is_none() && state.classification.is_none());
+        assert!(state.turn == Turn::Idle);
     }
 
     #[cfg(unix)]

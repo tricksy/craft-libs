@@ -15,8 +15,13 @@ pub trait App {
     const LAUNCH: LaunchPolicy;
     /// Apps opt in to the interview and design check with their own document policy.
     const GATES: Option<GatePolicy> = None;
+    const SETUP_CHECKS_CODEX: bool = true;
 
-    fn plugin_folder(executable: &Path) -> Option<PathBuf>;
+    /// App plugins, in load order after the embedded studio-design plugin.
+    fn plugin_folders(_executable: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    /// `plugin` is the first app plugin folder, if one is supplied.
     fn extra_servers(cli: &Path, plugin: Option<&Path>, knowledge: &Self::Knowledge) -> Result<Vec<McpServer>, StartError>;
     fn allowed_tools(knowledge: &Self::Knowledge) -> Cow<'static, str>;
 
@@ -58,6 +63,22 @@ pub trait Knowledge: Default {
     fn enqueue(&mut self, session: String, turn: TurnEvidence, reply: String);
     fn poll(&mut self, ctx: &egui::Context);
     fn quit(&mut self);
+}
+
+/// Knowledge callbacks for an app without a knowledge store.
+#[derive(Default)]
+pub struct NoKnowledge;
+
+impl Knowledge for NoKnowledge {
+    fn open(_history: &Path) -> Self {
+        Self
+    }
+
+    fn enqueue(&mut self, _session: String, _turn: TurnEvidence, _reply: String) {}
+
+    fn poll(&mut self, _ctx: &egui::Context) {}
+
+    fn quit(&mut self) {}
 }
 
 /// Redacted evidence from a successfully completed turn.

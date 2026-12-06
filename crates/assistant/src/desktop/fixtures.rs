@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::{
     App, AssistantState, Change, Fence, GatePolicy, Knowledge, LaunchPolicy, McpServer, PaneText, Permission, StartError, Style, TurnEvidence,
@@ -65,9 +65,6 @@ impl<const GATED: bool> App for FixtureApp<GATED> {
         None
     };
 
-    fn plugin_folder(_: &Path) -> Option<PathBuf> {
-        None
-    }
     fn extra_servers(_: &Path, _: Option<&Path>, _: &FixtureKnowledge) -> Result<Vec<McpServer>, StartError> {
         Ok(Vec::new())
     }

@@ -325,9 +325,9 @@ fn read_token_file(path: &Path) -> Result<String, AutomationError> {
     Ok(token)
 }
 
-/// Create the token file `path` holding `token` and a newline. An error keeps the kind of the one
-/// that caused it, with the path in its message.
-fn create_token_file(path: &Path, token: &str) -> std::io::Result<()> {
+/// Create a new owner-only token file holding an already validated token and a newline.
+/// An error keeps the kind of the one that caused it, with the path in its message.
+pub fn create_token_file(path: &Path, token: &str) -> std::io::Result<()> {
     let at = |p: &Path, e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", p.display()));
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| at(parent, e))?;
