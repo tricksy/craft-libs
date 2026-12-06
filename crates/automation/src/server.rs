@@ -288,6 +288,7 @@ fn serve_connection(stream: TcpStream, token: &str, tx: &Sender<ControlRequest>,
                 let deadline = motion::now() + REPLY_DEADLINE;
                 let (mut req, rrx) = ControlRequest::new(method, params);
                 req.deadline = Some(deadline);
+                req.from_assistant = msg["origin"] == crate::ASSISTANT_BRIDGE_ORIGIN;
                 let dispatch = req.dispatch.clone();
                 if tx.send(req).is_err() {
                     break;

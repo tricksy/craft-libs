@@ -1,0 +1,15 @@
+[package]
+name = "craft-agent-cursor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Animated automation cursors and paced egui canvas input for Craft apps"
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-ui = { workspace = true }
+egui = { workspace = true }

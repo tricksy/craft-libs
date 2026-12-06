@@ -12,6 +12,8 @@ pub use craft_aaf as aaf;
 pub use craft_aep as aep;
 #[cfg(feature = "affinity")]
 pub use craft_affinity as affinity;
+#[cfg(feature = "agent-cursor")]
+pub use craft_agent_cursor as agent_cursor;
 #[cfg(feature = "ai")]
 pub use craft_ai as ai;
 #[cfg(feature = "ai-core")]
@@ -458,6 +460,10 @@ pub use craft_y4m as y4m;
 pub use craft_zip as zip;
 #[cfg(feature = "ui")]
 pub use egui;
+
+/// The editor assistant conversation pane and its host integration.
+#[cfg(feature = "assistant")]
+pub use craft_assistant as assistant;
 
 /// The types an app imports first: the host handle, a dialog stack, the dialog outcome and the theme
 /// tokens.

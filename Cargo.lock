@@ -1738,10 +1738,12 @@ dependencies = [
  "craft-aaf",
  "craft-aep",
  "craft-affinity",
+ "craft-agent-cursor",
  "craft-ai",
  "craft-ai-core",
  "craft-android-res",
  "craft-anicraft-format",
+ "craft-assistant",
  "craft-assuan",
  "craft-atomic",
  "craft-audio",
@@ -1993,6 +1995,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-agent-cursor"
+version = "0.1.0"
+dependencies = [
+ "craft-ui",
+ "egui",
+]
+
+[[package]]
 name = "craft-ai"
 version = "0.1.0"
 dependencies = [
@@ -2055,6 +2065,21 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "craft-assistant"
+version = "0.1.0"
+dependencies = [
+ "craft-atomic",
+ "craft-behavior",
+ "craft-theme",
+ "craft-ui",
+ "egui",
+ "egui_kittest",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
