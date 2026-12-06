@@ -1,20 +1,30 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use super::{App, AssistantState, Change, Fence, Knowledge, LaunchPolicy, McpServer, PaneText, Permission, StartError, Style, TurnEvidence};
+use super::{
+    App, AssistantState, Change, Fence, GatePolicy, Knowledge, LaunchPolicy, McpServer, PaneText, Permission, StartError, Style, TurnEvidence,
+};
 
-pub(super) struct Fixture;
+pub(super) struct FixtureApp<const GATED: bool>;
+pub(super) type Fixture = FixtureApp<false>;
 pub(super) type State = AssistantState<Fixture>;
 
-impl Knowledge for () {
-    fn open(_: &Path) -> Self {}
-    fn enqueue(&mut self, _: String, _: TurnEvidence, _: String) {}
+#[derive(Default)]
+pub(super) struct FixtureKnowledge(pub(super) Vec<(String, TurnEvidence, String)>);
+
+impl Knowledge for FixtureKnowledge {
+    fn open(_: &Path) -> Self {
+        Self::default()
+    }
+    fn enqueue(&mut self, session: String, evidence: TurnEvidence, reply: String) {
+        self.0.push((session, evidence, reply));
+    }
     fn poll(&mut self, _: &egui::Context) {}
     fn quit(&mut self) {}
 }
 
-impl App for Fixture {
-    type Knowledge = ();
+impl<const GATED: bool> App for FixtureApp<GATED> {
+    type Knowledge = FixtureKnowledge;
 
     const TEXT: PaneText = PaneText {
         message_key: "fixture.assistant.message",
@@ -40,20 +50,35 @@ impl App for Fixture {
         question_deferred: "The person left this to you. Choose the recommended option, continue, and say what you chose.",
     };
 
+    const GATES: Option<GatePolicy> = if GATED {
+        Some(GatePolicy {
+            changes_document: |request| matches!(request.name.as_str(), "create" | "edit"),
+            interview_skill: "fixture:interview",
+            check_skill: "fixture:check",
+            interview_denial: "Hold creation until the brief is settled.",
+            interview_notice: "First, a few questions.",
+            check_prompt: "Check the design before finishing.",
+            check_notice: "Checking the design.",
+            check_warning: "Design check was skipped.",
+        })
+    } else {
+        None
+    };
+
     fn plugin_folder(_: &Path) -> Option<PathBuf> {
         None
     }
-    fn extra_servers(_: &Path, _: Option<&Path>, _: &()) -> Result<Vec<McpServer>, StartError> {
+    fn extra_servers(_: &Path, _: Option<&Path>, _: &FixtureKnowledge) -> Result<Vec<McpServer>, StartError> {
         Ok(Vec::new())
     }
-    fn allowed_tools(_: &()) -> Cow<'static, str> {
+    fn allowed_tools(_: &FixtureKnowledge) -> Cow<'static, str> {
         "Skill,Agent,Task".into()
     }
     fn deny(_: &Permission) -> Option<&'static str> {
         None
     }
-    fn change(_: &Permission) -> Change {
-        Change::Confirm
+    fn change(request: &Permission) -> Change {
+        if GATED && matches!(request.name.as_str(), "create" | "edit") { Change::Major } else { Change::Confirm }
     }
     fn fence_reason(_: Fence) -> &'static str {
         "Fixture work-folder refusal."

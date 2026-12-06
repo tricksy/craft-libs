@@ -102,6 +102,12 @@ pub enum Item {
         status: QuestionStatus,
     },
     DesignSkillsMissing,
+    Notice {
+        text: String,
+        warning: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent_prompt: Option<String>,
+    },
     Error {
         text: String,
     },
@@ -129,6 +135,12 @@ impl Item {
             | Self::Error { text }
             | Self::Restored { request: text, .. }
             | Self::Reapplied { request: text, .. } => map(text),
+            Self::Notice { text, sent_prompt, .. } => {
+                map(text);
+                if let Some(prompt) = sent_prompt {
+                    map(prompt);
+                }
+            }
             Self::Tool { name, input } => {
                 map(name);
                 map(input);

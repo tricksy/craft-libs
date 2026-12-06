@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use craft_atomic::{NewFilePermissions, WriteOptions};
 use serde::{Deserialize, Serialize};
 
+use super::gates::InterviewProgress;
 use super::protocol::{Answers, Decision, Item, QuestionStatus};
 
 const ITEM_LIMIT: usize = 500;
@@ -25,6 +26,9 @@ pub struct Conversation {
     /// When the last item was added, in seconds since the Unix epoch; absent in conversations saved before it was kept.
     #[serde(default)]
     pub updated: Option<i64>,
+    /// Answers update their original card, and old items can be trimmed. Keep the interview's actual progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) interview: Option<InterviewProgress>,
     /// Goings back the person may still undo in the document's history, by the index of the request. They last as
     /// long as the app runs and their document stays open, so they are not saved.
     #[serde(skip)]

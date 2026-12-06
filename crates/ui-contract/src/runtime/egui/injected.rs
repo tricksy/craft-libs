@@ -311,6 +311,7 @@ struct Injected {
     withdrawn: bool,
     /// How a failure names the node of a node action withdrawn because its node is gone ([`take_gone`]).
     gone: Option<String>,
+    separate_from_user_input: bool,
     /// The Caps Lock state injected input sets in place of the platform's.
     caps_lock: Option<bool>,
 }
@@ -406,6 +407,10 @@ fn remove_event_run(events: &mut Vec<Event>, step: &[Event]) {
     }
 }
 
+pub(crate) fn separate_from_user_input(ctx: &Context, separate: bool) {
+    Service::<Injected>::run(ctx, |injected| injected.separate_from_user_input = separate);
+}
+
 /// The input hook's first step: appends the next queued step of `input.viewport_id` to `input.events`. Returns
 /// whether a pass of the viewport must follow: steps remain queued. A step that rests holds the queue until the
 /// input time passes its rest, and asks for the pass that ends it. A window focus loss in the input ends what injected
@@ -419,7 +424,11 @@ pub(crate) fn input_hook(ctx: &Context, input: &mut egui::RawInput) -> bool {
     let held = crate::runtime::frame::held_for(ctx, viewport, frame);
     let retargets = |lane: &Lane| lane.withdrawn || lane.flight.as_ref().is_some_and(|flight| flight.pass >= pass_nr && flight.focus != focused);
     // A target change reads the kept tree for the nodes its node actions address.
-    let changed = Service::<Injected>::run(ctx, |injected| injected.lanes.get(&viewport).is_some_and(retargets));
+    let (changed, isolate_input) =
+        Service::<Injected>::run(ctx, |injected| (injected.lanes.get(&viewport).is_some_and(retargets), injected.separate_from_user_input));
+    let separate_user_input = isolate_input
+        && (!input.dropped_files.is_empty()
+            || input.events.iter().chain(&held).any(|event| !matches!(event, Event::PointerMoved(_) | Event::MouseMoved(_))));
     let tree = changed.then(|| super::access::kept_tree(ctx, viewport)).flatten();
     let mut wake = None;
     let follow = Service::<Injected>::run(ctx, |injected| {
@@ -462,6 +471,9 @@ pub(crate) fn input_hook(ctx: &Context, input: &mut egui::RawInput) -> bool {
         if lane.entered == Some(frame) {
             // A later pass of the frame whose first pass took a step takes none: input enters a frame's first pass
             // only. The step in flight still ends, or is withdrawn, as above.
+            return !lane.queue.is_empty();
+        }
+        if separate_user_input {
             return !lane.queue.is_empty();
         }
         if let Some(step) = lane.queue.pop_front() {
@@ -877,6 +889,7 @@ pub(crate) fn end(ctx: &Context) {
         inject_release(ctx, viewport, None, Released::All);
     }
     set_caps_lock(ctx, None);
+    separate_from_user_input(ctx, false);
 }
 
 /// Whether nothing is queued and no step awaits its pass or its rest: the application may answer its waiters.

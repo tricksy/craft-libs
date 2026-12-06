@@ -1,3 +1,4 @@
+mod gates;
 mod history;
 mod host;
 mod markdown;
@@ -15,7 +16,7 @@ mod fixtures;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
-pub use host::{App, Canvas, Knowledge, LaunchPolicy, PaneText, Style, TurnEvidence};
+pub use host::{App, Canvas, GatePolicy, Knowledge, LaunchPolicy, PaneText, Style, TurnEvidence};
 pub use process::{ClaudeJob, JobEvent, McpServer, StartError, configured_stdio_server, find_claude, sibling_cli};
 #[cfg(feature = "test-support")]
 pub use process::{TestLaunch, test_launch_arguments};
@@ -75,6 +76,7 @@ struct Submission {
 pub struct Pending {
     pub index: usize,
     pub request: PendingRequest,
+    changes_document: bool,
 }
 
 pub enum PendingRequest {
@@ -110,6 +112,7 @@ pub struct AssistantState<A: App> {
     history: HistoryPane,
     knowledge: A::Knowledge,
     evidence: Option<TurnEvidence>,
+    gates: gates::TurnGates,
     path: Option<PathBuf>,
     write_dir: Option<PathBuf>,
     link_token_file: Option<PathBuf>,
@@ -189,6 +192,7 @@ impl<A: App> Default for AssistantState<A> {
             history: Default::default(),
             knowledge: Default::default(),
             evidence: Default::default(),
+            gates: Default::default(),
             path: Default::default(),
             write_dir: Default::default(),
             link_token_file: Default::default(),
@@ -337,11 +341,11 @@ impl<A: App> AssistantState<A> {
         if bridge.launch_flags { self.launch_token_file.as_deref() } else { self.link_token_file.as_deref() }
     }
 
-    fn start(&mut self, ctx: &egui::Context, bridge: Bridge, model: Model) -> Result<(), StartError> {
+    fn start(&mut self, ctx: &egui::Context, bridge: Bridge, model: Model, spawn: process::Spawn<A>) -> Result<(), StartError> {
         let token_file = self.token_file(bridge).ok_or(StartError::TokenFile)?;
         let launch =
             Launch { port: bridge.port, token_file, directory: self.write_dir.as_deref(), resume: self.conversation.session_id.as_deref(), model };
-        let (process, redactions) = Process::start::<A>(launch, &self.knowledge, ctx)?;
+        let (process, redactions) = spawn(launch, &self.knowledge, ctx)?;
         self.resume_first_turn = self.conversation.session_id.is_some();
         self.initialized = false;
         self.stderr.clear();
@@ -386,7 +390,7 @@ impl<A: App> AssistantState<A> {
             drop(self.process.take());
         }
         if self.process.is_none()
-            && let Err(err) = self.start(ctx, bridge, model)
+            && let Err(err) = self.start(ctx, bridge, model, Process::start::<A>)
         {
             if matches!(err, StartError::MissingClaude) {
                 self.setup.auth = setup::Auth::Missing;
@@ -409,7 +413,7 @@ impl<A: App> AssistantState<A> {
                 .join("\n");
             Cow::Owned(format!("{notes}\n\n{}", A::request_text(&submission.text, submission.new_canvas)))
         };
-        if self.write(ctx, &protocol::user(&request)) {
+        if self.process.as_ref().is_some_and(|process| process.submit(&request)) {
             self.turn = Turn::Running;
             self.turn_started = Some(Instant::now());
             self.confirmation = self.settings.confirmation;
@@ -427,6 +431,7 @@ impl<A: App> AssistantState<A> {
             self.checkpoint_due = Some(index);
             self.add(ctx, Item::Model { model });
         } else {
+            self.send_failed(ctx);
             self.drop_capture();
         }
     }
@@ -488,11 +493,14 @@ impl<A: App> AssistantState<A> {
         if self.turn != Turn::Running {
             return;
         }
-        let Some(Pending { index, request }) = self.pending.pop_front() else { return };
+        let Some(Pending { index, request, changes_document }) = self.pending.pop_front() else { return };
         match (request, reply) {
             (PendingRequest::Permission(request), Reply::Permission(allow)) => {
                 if self.write(ctx, &protocol::permission_response(request, allow, A::LAUNCH.permission_denied)) {
                     self.conversation.decide(index, if allow { Decision::Allow } else { Decision::Deny });
+                    if allow && changes_document {
+                        self.record_document_change();
+                    }
                 } else {
                     self.conversation.dismiss(index);
                 }
@@ -500,6 +508,9 @@ impl<A: App> AssistantState<A> {
             (PendingRequest::Question(card), Reply::Question(mut answers)) => {
                 if self.write(ctx, &protocol::question_response(card.request, answers.as_ref(), A::LAUNCH.question_deferred)) {
                     if let Some(answers) = &mut answers {
+                        if !answers.is_empty() {
+                            self.record_interview_answer();
+                        }
                         protocol::map_answers(answers, |text| self.redactions.redact(text));
                         if let Some(evidence) = &mut self.evidence {
                             evidence.messages.push(serde_json::json!({"interview_answers": answers}));
@@ -510,7 +521,7 @@ impl<A: App> AssistantState<A> {
                     self.conversation.dismiss(index);
                 }
             }
-            (request, _) => self.pending.push_front(Pending { index, request }),
+            (request, _) => self.pending.push_front(Pending { index, request, changes_document }),
         }
         self.focus_request = self.pending.front().map(|pending| pending.index);
         self.focus_message = self.focus_request.is_none();
@@ -520,9 +531,13 @@ impl<A: App> AssistantState<A> {
         if self.process.as_ref().is_some_and(|process| process.send(message)) {
             true
         } else {
-            self.error(ctx, (A::TEXT.translate)("Could not send a message to Claude Code.").to_string());
+            self.send_failed(ctx);
             false
         }
+    }
+
+    fn send_failed(&mut self, ctx: &egui::Context) {
+        self.error(ctx, (A::TEXT.translate)("Could not send a message to Claude Code.").to_string());
     }
 
     pub fn poll(&mut self, ctx: &egui::Context, bridge: Option<Bridge>) {
@@ -533,6 +548,10 @@ impl<A: App> AssistantState<A> {
         }
         self.knowledge.poll(ctx);
         self.poll_classification(ctx, bridge);
+        self.poll_process(ctx, bridge, Process::start::<A>);
+    }
+
+    fn poll_process(&mut self, ctx: &egui::Context, bridge: Option<Bridge>, spawn: process::Spawn<A>) {
         let Some(mut process) = self.process.take() else { return };
         let mut outputs = Vec::new();
         process.drain(|output| outputs.push(output));
@@ -541,9 +560,17 @@ impl<A: App> AssistantState<A> {
             self.receive(ctx, output, connected.then_some(&process));
         }
         if std::mem::take(&mut self.restart_process) {
+            let model = process.model;
+            drop(process);
+            if std::mem::take(&mut self.gates.resume_check)
+                && let Some(bridge) = bridge
+            {
+                self.resume_for_check(ctx, bridge, model, spawn);
+            }
             return;
         }
         if !connected {
+            self.preserve_incomplete_check(ctx);
             self.end_turn();
             self.error(ctx, (A::TEXT.translate)("The assistant disconnected because the agent connection changed.").to_string());
             self.save(ctx);
@@ -581,6 +608,10 @@ impl<A: App> AssistantState<A> {
     }
 
     fn receive(&mut self, ctx: &egui::Context, output: Output, process: Option<&Process>) {
+        // Outputs after the result still belong to the retiring child, including late helper permission requests.
+        if self.gates.resume_check {
+            return;
+        }
         match output {
             Output::Stdout(line) => {
                 for event in protocol::parse(&line) {
@@ -600,6 +631,7 @@ impl<A: App> AssistantState<A> {
                 }
                 // A child that cannot be written to is not used for another turn, even while it still runs.
                 self.restart_process = true;
+                self.preserve_incomplete_check(ctx);
                 self.end_turn();
                 self.error(ctx, format!("{} {err}", (A::TEXT.translate)("Could not write to Claude Code.")));
                 self.save(ctx);
@@ -615,6 +647,7 @@ impl<A: App> AssistantState<A> {
                 self.remember_session(Some(session));
             }
             Event::Item(item) => {
+                self.observe_gate_skill(&item);
                 if let Item::Tool { name, input } = &item
                     && leaves_work_running(name, input)
                 {
@@ -627,7 +660,7 @@ impl<A: App> AssistantState<A> {
                     if let Some(process) = process
                         && !process.send(&protocol::permission_denied(request, reason))
                     {
-                        self.error(ctx, (A::TEXT.translate)("Could not send a message to Claude Code.").to_string());
+                        self.send_failed(ctx);
                     }
                     return;
                 }
@@ -648,11 +681,14 @@ impl<A: App> AssistantState<A> {
                     self.refuse_outside_turn(ctx, PendingRequest::Permission(request), process);
                     return;
                 }
+                let changes_document = Self::changes_document(&request);
                 if let Some(process) = process
                     && routing::can_run_without_confirmation(self.confirmation, A::change(&request))
                 {
                     if !process.send(&protocol::permission_response(request, true, A::LAUNCH.permission_denied)) {
-                        self.error(ctx, (A::TEXT.translate)("Could not send a message to Claude Code.").to_string());
+                        self.send_failed(ctx);
+                    } else if changes_document {
+                        self.record_document_change();
                     }
                     return;
                 }
@@ -666,7 +702,7 @@ impl<A: App> AssistantState<A> {
                     shorten_line(&mut request.description);
                 }
                 let item = Item::Permission { name: request.name.clone(), description: request.description.clone(), decision: None };
-                self.queue_request(ctx, item, PendingRequest::Permission(request));
+                self.queue_request(ctx, item, PendingRequest::Permission(request), changes_document);
             }
             Event::Question(request) => {
                 if self.turn != Turn::Running {
@@ -675,19 +711,19 @@ impl<A: App> AssistantState<A> {
                 }
                 let card = QuestionCard::new(request, &self.redactions);
                 let item = Item::Question { questions: card.prompts.clone(), answers: None, status: QuestionStatus::Pending };
-                self.queue_request(ctx, item, PendingRequest::Question(card));
+                self.queue_request(ctx, item, PendingRequest::Question(card), false);
             }
             Event::Result { session_id, error, reply } => self.result(ctx, session_id, error, reply, process),
         }
     }
 
-    fn queue_request(&mut self, ctx: &egui::Context, item: Item, request: PendingRequest) {
+    fn queue_request(&mut self, ctx: &egui::Context, item: Item, request: PendingRequest, changes_document: bool) {
         let index = self.add(ctx, item);
         if self.pending.is_empty() {
             self.focus_request = Some(index);
             self.focus_message = false;
         }
-        self.pending.push_back(Pending { index, request });
+        self.pending.push_back(Pending { index, request, changes_document });
     }
 
     fn remember_session(&mut self, id: Option<String>) {
@@ -703,9 +739,20 @@ impl<A: App> AssistantState<A> {
     fn result(&mut self, ctx: &egui::Context, session_id: Option<String>, error: Option<String>, reply: Option<String>, process: Option<&Process>) {
         let resume_failed =
             std::mem::take(&mut self.resume_first_turn) && self.turn != Turn::Stopping && error.as_deref().is_some_and(routing::missing_session);
+        if error.is_none() {
+            self.remember_session(session_id);
+            if self.continue_for_check(ctx, process) {
+                let mut original_reply = reply.unwrap_or_default();
+                self.redactions.redact(&mut original_reply);
+                self.gates.reply_before_check = Some(original_reply);
+                self.save(ctx);
+                return;
+            }
+        }
         // A turn the person stopped ends with Claude Code's own note about the interruption: not an error to show.
         let stopped = self.turn == Turn::Stopping;
         let evidence = (self.turn == Turn::Running && error.is_none()).then(|| self.evidence.take()).flatten();
+        self.preserve_incomplete_check(ctx);
         self.end_turn_with(process);
         let succeeded = error.is_none();
         if let Some(error) = error.filter(|error| !(stopped && protocol::interruption_note(error))) {
@@ -714,24 +761,23 @@ impl<A: App> AssistantState<A> {
         if resume_failed {
             self.resume_failed(ctx);
             self.restart_process = true;
-        } else if succeeded {
-            self.remember_session(session_id);
-            if let (Some(evidence), Some(session)) = (evidence, &self.conversation.session_id) {
-                let mut reply = reply.unwrap_or_default();
-                self.redactions.redact(&mut reply);
-                self.knowledge.enqueue(session.clone(), evidence, reply);
-                ctx.request_repaint();
-            }
+        } else if succeeded && let (Some(evidence), Some(session)) = (evidence, &self.conversation.session_id) {
+            let mut reply = reply.unwrap_or_default();
+            self.redactions.redact(&mut reply);
+            self.knowledge.enqueue(session.clone(), evidence, reply);
+            ctx.request_repaint();
         }
         self.save(ctx);
     }
 
     fn exited(&mut self, ctx: &egui::Context, status: String) {
+        let resume_failed = std::mem::take(&mut self.resume_first_turn) && !self.initialized && routing::missing_session(&self.stderr);
+        self.preserve_incomplete_check(ctx);
         self.end_turn();
         let label = (A::TEXT.translate)("Claude Code exited.");
         let detail = if self.stderr.is_empty() { format!("{label} {status}") } else { format!("{label} {status}\n{}", self.stderr) };
         self.error(ctx, detail);
-        if std::mem::take(&mut self.resume_first_turn) && !self.initialized && routing::missing_session(&self.stderr) {
+        if resume_failed {
             self.resume_failed(ctx);
         }
         self.save(ctx);
@@ -752,6 +798,18 @@ impl<A: App> AssistantState<A> {
         self.turn = if self.classification.is_some() { Turn::Classifying } else { Turn::Idle };
         self.turn_started = None;
         self.evidence = None;
+        self.gates = gates::TurnGates::default();
+        self.dismiss_pending(process);
+        self.retire_child_if_due(process);
+    }
+
+    fn retire_child_if_due(&mut self, process: Option<&Process>) -> bool {
+        let retire = std::mem::take(&mut self.retire_child_after_turn) && process.is_some();
+        self.restart_process |= retire;
+        retire
+    }
+
+    fn dismiss_pending(&mut self, process: Option<&Process>) {
         self.focus_request = None;
         // Claude Code waits for every request it sent: one still open when the turn ends is refused, not left hanging.
         for pending in std::mem::take(&mut self.pending) {
@@ -761,9 +819,6 @@ impl<A: App> AssistantState<A> {
                 self.restart_process = true;
             }
             self.conversation.dismiss(pending.index);
-        }
-        if std::mem::take(&mut self.retire_child_after_turn) && process.is_some() {
-            self.restart_process = true;
         }
     }
 
@@ -925,6 +980,9 @@ impl<A: App> AssistantState<A> {
             Item::Assistant { text } => self.announcements.push((text.clone(), Politeness::Polite)),
             Item::Model { model } => self.announcements.push((model.label(A::TEXT.translate).to_owned(), Politeness::Polite)),
             Item::Error { text } => self.announcements.push((text.clone(), Politeness::Assertive)),
+            Item::Notice { text, warning, .. } => {
+                self.announcements.push((text.clone(), if *warning { Politeness::Assertive } else { Politeness::Polite }));
+            }
             Item::Permission { name, description, .. } => {
                 self.announcements.push((format!("{} {name}. {description}", (A::TEXT.translate)("Permission requested.")), Politeness::Assertive));
             }
@@ -1043,7 +1101,7 @@ mod tests {
         let request = |id: &str| Permission { id: id.into(), name: "Bash".into(), description: "List files".into(), input: json!({"command": "ls"}) };
         let card = |state: &mut AssistantState, id: &str| {
             let index = state.conversation.items.len();
-            state.pending.push_back(Pending { index, request: PendingRequest::Permission(request(id)) });
+            state.pending.push_back(Pending { index, request: PendingRequest::Permission(request(id)), changes_document: false });
         };
 
         // Stop: the waiting card is refused at once, and the child is replaced when the turn ends.

@@ -16,7 +16,7 @@ use super::{AssistantState, Turn};
 
 #[derive(Default)]
 pub(super) struct HistoryPane {
-    document_open: bool,
+    pub(super) document_open: bool,
     document: Option<String>,
     image: Option<PathBuf>,
     /// Only the conversations kept with the open image are listed.

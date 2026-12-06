@@ -202,6 +202,11 @@ impl WindowHost {
         injected::in_pass(&self.ctx)
     }
 
+    /// Give physical input its own pass while the caller assigns a policy to injected input.
+    pub fn separate_injected_from_user_input(&self, separate: bool) {
+        injected::separate_from_user_input(&self.ctx, separate);
+    }
+
     /// Adds `equivalent` to the next input of `viewport`: a key equivalent the platform's menu took from the window
     /// reaches the application as the key press the user made.
     pub fn key_equivalent(&self, viewport: ViewportId, equivalent: KeyEquivalent) {

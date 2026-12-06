@@ -235,8 +235,9 @@ impl<A: App> AssistantState<A> {
                         undone_request_note(ui, tokens, &self.conversation, index, item);
                     }
                 }
-                let at_work =
-                    self.conversation.items.back().is_none_or(|item| is_tool_item(item) || matches!(item, Item::User { .. } | Item::Model { .. }));
+                let at_work = self.conversation.items.back().is_none_or(|item| {
+                    is_tool_item(item) || matches!(item, Item::User { .. } | Item::Model { .. } | Item::Notice { warning: false, .. })
+                });
                 if thinking && at_work {
                     thinking_row(ui, tokens, self.turn_started.map_or(Duration::ZERO, |start| start.elapsed()));
                 }
@@ -819,6 +820,8 @@ fn transcript_item(ui: &mut Ui, tokens: &Style, item: &Item, bubble_colors: (Col
         }
         Item::Question { questions, answers, status } => answered_question(ui, tokens, questions, answers.as_ref(), *status),
         Item::DesignSkillsMissing => notice_chip(ui, tokens, tokens.warning, tokens.translate("Design skills not found")),
+        Item::Notice { text, warning: true, .. } => notice_chip(ui, tokens, tokens.warning, text),
+        Item::Notice { text, .. } => dim(ui, tokens, text),
         Item::Error { text } => error_chip(ui, tokens, text),
         Item::Reapplied { request, .. } => {
             let text = fmt(tokens.translate("Back: the work from “{request}” is on the canvas again."), &[("request", request)]);

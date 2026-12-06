@@ -88,12 +88,17 @@ pub(super) enum Output {
     },
 }
 
+struct Input {
+    line: String,
+    submission: bool,
+}
+
 pub(super) struct Process {
     pub port: u16,
     pub model: Model,
     pub has_design_skills: bool,
     child: Child,
-    stdin: Sender<String>,
+    stdin: Sender<Input>,
     output: Receiver<Output>,
     reader_count: usize,
     exited: Option<(ExitStatus, Instant)>,
@@ -107,6 +112,8 @@ pub(super) struct Launch<'a> {
     pub resume: Option<&'a str>,
     pub model: Model,
 }
+
+pub(super) type Spawn<A> = fn(Launch<'_>, &<A as App>::Knowledge, &egui::Context) -> Result<(Process, Redactions), StartError>;
 
 impl Process {
     pub(super) fn start<A: App>(launch: Launch<'_>, knowledge: &A::Knowledge, ctx: &egui::Context) -> Result<(Self, Redactions), StartError> {
@@ -193,7 +200,7 @@ impl Process {
         Ok(process)
     }
 
-    fn connect_pipes(&mut self, input: Receiver<String>, output: &Sender<Output>, ctx: &egui::Context) -> io::Result<()> {
+    fn connect_pipes(&mut self, input: Receiver<Input>, output: &Sender<Output>, ctx: &egui::Context) -> io::Result<()> {
         let stdin = self.child.stdin.take().ok_or_else(missing_pipe)?;
         let stdout = self.child.stdout.take().ok_or_else(missing_pipe)?;
         let stderr = self.child.stderr.take().ok_or_else(missing_pipe)?;
@@ -211,7 +218,19 @@ impl Process {
     }
 
     pub(super) fn send(&self, message: &Value) -> bool {
-        self.stdin.send(message.to_string()).is_ok()
+        self.stdin.send(Input { line: message.to_string(), submission: false }).is_ok()
+    }
+
+    pub(super) fn submit(&self, text: &str) -> bool {
+        self.stdin.send(Input { line: protocol::user(text).to_string(), submission: true }).is_ok()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn echoed(&self) -> Value {
+        match self.output.recv_timeout(Duration::from_secs(5)).expect("child output") {
+            Output::Stdout(line) => serde_json::from_str(&line).expect("echoed JSON"),
+            _ => panic!("expected a line echoed by the child"),
+        }
     }
 
     pub(super) fn drain(&mut self, mut handle: impl FnMut(Output)) {
@@ -271,10 +290,9 @@ fn spawn_reader(reader: impl io::Read + Send + 'static, output: fn(String) -> Ou
     Ok(())
 }
 
-fn write_lines(mut stdin: impl Write, input: Receiver<String>, output: &Sender<Output>, ctx: &egui::Context) {
-    for line in input {
+fn write_lines(mut stdin: impl Write, input: Receiver<Input>, output: &Sender<Output>, ctx: &egui::Context) {
+    for Input { line, submission } in input {
         if let Err(err) = writeln!(stdin, "{line}").and_then(|()| stdin.flush()) {
-            let submission = serde_json::from_str::<Value>(&line).is_ok_and(|value| value["type"] == "user");
             notify(output, Output::WriteFailed { error: err, submission }, ctx);
             break;
         }
@@ -361,7 +379,11 @@ fn mcp_config(
     let token_file = token_file.to_str().ok_or(StartError::TokenFile)?;
     let mut config = json!({
         "mcpServers": {
-            name: {"command": cli, "args": ["mcp", "--bridge", port.to_string(), "--control-token-file", token_file]}
+            name: {
+                "command": cli,
+                "args": ["mcp", "--bridge", port.to_string(), "--control-token-file", token_file],
+                "env": {"CRAFT_ASSISTANT_BRIDGE": "1"}
+            }
         }
     });
     let private = servers.iter().any(|server| server.private);
@@ -561,6 +583,7 @@ mod tests {
             assert_eq!(server["command"].as_str(), cli.to_str());
             assert_eq!(server["args"][2], "49324");
             assert_eq!(server["args"][4].as_str(), token_file.to_str());
+            assert_eq!(server["env"]["CRAFT_ASSISTANT_BRIDGE"], "1");
             assert!(!args.iter().any(|arg| arg.to_string_lossy().contains("example-token-content")));
         }
         Ok(())

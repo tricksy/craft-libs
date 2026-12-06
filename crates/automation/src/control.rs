@@ -58,6 +58,8 @@ pub struct ControlRequest {
     pub method: String,
     /// The request parameters as JSON.
     pub params: Value,
+    /// Origin the studio bridge sets outside its tool arguments.
+    pub from_assistant: bool,
     /// Where the answer goes; the transport reads the other end.
     pub reply: Sender<ControlResponse>,
     /// Requests still queued at this instant are rejected; dispatched work continues.
@@ -70,7 +72,7 @@ impl ControlRequest {
     /// A request with no deadline and a fresh reply channel (tests, in-process clients).
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<ControlResponse>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (Self { method: method.into(), params, reply: tx, deadline: None, dispatch: Dispatch::default() }, rx)
+        (Self { method: method.into(), params, from_assistant: false, reply: tx, deadline: None, dispatch: Dispatch::default() }, rx)
     }
 
     /// `self` with its deadline [`REPLY_DEADLINE`] from now.
@@ -162,10 +164,20 @@ impl Reply {
         Self::Screenshot { token, path: params.path, region: params.region, viewport }
     }
 
+    /// The engine refused to admit a new document before the assistant's interview.
+    pub fn document_creation_denied(message: &str) -> Self {
+        Self::Done(document_creation_denied_reply(message))
+    }
+
     /// `Done` with the [`result_reply`] of a method's result.
     pub fn from_result(r: Result<Value, String>) -> Self {
         Self::Done(result_reply(r))
     }
+}
+
+/// Return a typed failure for creation refused while the assistant interview is pending.
+pub fn document_creation_denied_reply(message: &str) -> ControlResponse {
+    json!({"ok": false, "error": message, "error_code": "document_creation_denied"})
 }
 
 /// The reply for a method's result: `{"ok": true, "result": value}` for `Ok(value)`,
@@ -270,8 +282,13 @@ impl ControlChannel {
     /// pass that reached the end of the UI with the injected queue empty; an early-returning pass
     /// keeps the waiters.
     pub fn input_processed(&mut self) {
+        self.input_replied(&result_reply(Ok(Value::Null)));
+    }
+
+    /// Respond to input waiters after their injected steps ran.
+    pub fn input_replied(&mut self, reply: &ControlResponse) {
         for waiter in self.input_waiters.drain(..) {
-            let _ = waiter.send(json!({"ok": true, "result": null}));
+            let _ = waiter.send(reply.clone());
         }
     }
 

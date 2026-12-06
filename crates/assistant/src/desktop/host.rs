@@ -13,6 +13,8 @@ pub trait App {
 
     const TEXT: PaneText;
     const LAUNCH: LaunchPolicy;
+    /// Apps opt in to the interview and design check with their own document policy.
+    const GATES: Option<GatePolicy> = None;
 
     fn plugin_folder(executable: &Path) -> Option<PathBuf>;
     fn extra_servers(cli: &Path, plugin: Option<&Path>, knowledge: &Self::Knowledge) -> Result<Vec<McpServer>, StartError>;
@@ -30,6 +32,19 @@ pub trait App {
     fn canvas_note(request: &str, went_back: bool) -> String;
     fn new_canvas_hint() -> &'static str;
     fn conversation_date(seconds: i64) -> Option<String>;
+}
+
+/// Optional design checks around tool permissions and successful turns.
+pub struct GatePolicy {
+    /// Whether this request creates a document, given whether the host has an active document.
+    pub changes_document: fn(&Permission) -> bool,
+    pub interview_skill: &'static str,
+    pub check_skill: &'static str,
+    pub interview_denial: &'static str,
+    pub interview_notice: &'static str,
+    pub check_prompt: &'static str,
+    pub check_notice: &'static str,
+    pub check_warning: &'static str,
 }
 
 /// Callbacks for the host's knowledge store. The host also draws its knowledge tab.

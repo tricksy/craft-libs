@@ -573,6 +573,37 @@ fn an_injected_step_held_behind_a_press_arrives_in_an_injected_pass() {
     assert_eq!(carrying, [true], "one pass carries the text, and it is the client's: {log:?}");
 }
 
+#[trial]
+fn isolated_injected_input_leaves_the_users_press_on_its_own() {
+    let log: Rc<RefCell<Vec<(bool, bool, bool)>>> = Rc::default();
+    let sink = log.clone();
+    let mut show = move |ui: &mut Ui| {
+        let ctx = ui.ctx();
+        let (pressed, typed) = ctx.input(|input| {
+            (
+                input.events.iter().any(|event| matches!(event, egui::Event::PointerButton { pressed: true, .. })),
+                input.events.iter().any(|event| matches!(event, egui::Event::Text(text) if text == "x")),
+            )
+        });
+        sink.borrow_mut().push((pressed, typed, craft_ui::runtime::windows::WindowHost::of(ctx).injected_pass()));
+    };
+    let mut frames = Frames::new();
+    frames.idle(2, &mut show);
+    let host = craft_ui::runtime::windows::WindowHost::of(&frames.ctx);
+    host.separate_injected_from_user_input(true);
+    host.inject_text(egui::ViewportId::ROOT, "x");
+    let at = Pos2::new(20.0, 20.0);
+    frames.frame(vec![pointer::moved(at), pointer::press(at)], &mut show);
+    assert!(!host.injected_idle(), "the injected step still waits");
+    frames.frame(vec![pointer::release(at)], &mut show);
+    frames.idle(3, &mut show);
+
+    let log = log.borrow();
+    assert!(log.contains(&(true, false, false)), "{log:?}");
+    assert!(log.contains(&(false, true, true)), "{log:?}");
+    assert!(log.iter().all(|(pressed, _, injected)| !(*pressed && *injected)), "{log:?}");
+}
+
 fn downs(phases: &[PressPhase]) -> usize {
     phases.iter().filter(|phase| matches!(phase, PressPhase::Down { .. })).count()
 }
