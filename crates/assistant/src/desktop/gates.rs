@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -15,6 +17,7 @@ pub(super) enum InterviewProgress {
 #[derive(Default)]
 pub(super) struct TurnGates {
     interview_notice_shown: bool,
+    pending_changes: BTreeMap<String, Permission>,
     needs_check: bool,
     check_requested: bool,
     pub(super) resume_check: bool,
@@ -62,12 +65,25 @@ impl<A: App> AssistantState<A> {
         A::GATES.is_some_and(|policy| (policy.changes_document)(request))
     }
 
-    pub(super) fn record_document_change(&mut self) {
-        self.gates.needs_check = true;
+    pub(super) fn track_document_change(&mut self, tool_use_id: Option<String>, request: Permission) {
+        if let Some(id) = tool_use_id {
+            self.gates.pending_changes.insert(id, request);
+        }
+    }
+
+    pub(super) fn resolve_document_change(&mut self, tool_use_id: &str, error: bool, text: &str) {
+        if let Some(request) = self.gates.pending_changes.remove(tool_use_id)
+            && self.turn == Turn::Running
+            && A::tool_changed_document(&request, error, text)
+        {
+            self.gates.needs_check = true;
+        }
     }
 
     /// Continue the same request, retiring its child first when earlier work may still be running.
     pub(super) fn continue_for_check(&mut self, ctx: &egui::Context, process: Option<&Process>) -> bool {
+        // Unresolved calls cannot supply evidence for the follow-up, even if it reuses the child.
+        self.gates.pending_changes.clear();
         let Some(policy) = A::GATES.filter(|_| self.turn == Turn::Running && self.gates.needs_check) else { return false };
         if self.gates.check_requested {
             self.gate_notice(ctx, policy.check_warning, true, None);

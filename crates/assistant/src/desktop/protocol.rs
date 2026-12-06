@@ -203,23 +203,23 @@ pub struct QuestionRequest {
 pub enum Event {
     Init(String),
     Item(Item),
-    Permission(Permission),
+    ToolResult { tool_use_id: Option<String>, error: bool, text: String, from_helper: bool },
+    Permission { request: Permission, tool_use_id: Option<String> },
     Question(QuestionRequest),
     Result { session_id: Option<String>, error: Option<String>, reply: Option<String> },
 }
 
 pub fn parse(line: &str) -> Vec<Event> {
     let Ok(message) = serde_json::from_str::<Value>(line) else { return Vec::new() };
-    // A helper agent's own messages arrive tagged with the step that started it. Its report reaches the assistant as
-    // that step's result; shown as well, it would read as the assistant's reply. The step's row says it is running.
+    // A helper agent's messages are hidden from the conversation, but its tool results can confirm document changes.
     let from_helper = message["parent_tool_use_id"].as_str().is_some_and(|id| !id.is_empty());
     match message["type"].as_str() {
-        Some("assistant" | "user") if from_helper => Vec::new(),
+        Some("assistant") if from_helper => Vec::new(),
         Some("system") if message["subtype"] == "init" => {
             message["session_id"].as_str().filter(|id| !id.is_empty()).map(|id| Event::Init(id.to_owned())).into_iter().collect()
         }
         Some("assistant") => blocks(&message["message"]["content"]).filter_map(assistant_block).map(Event::Item).collect(),
-        Some("user") => blocks(&message["message"]["content"]).filter_map(tool_result).map(Event::Item).collect(),
+        Some("user") => blocks(&message["message"]["content"]).filter_map(|block| tool_result(block, from_helper)).collect(),
         Some("control_request") if message["request"]["subtype"] == "can_use_tool" => tool_request(&message).into_iter().collect(),
         Some("result") if message["subtype"].is_string() => vec![Event::Result {
             session_id: message["session_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned),
@@ -232,15 +232,16 @@ pub fn parse(line: &str) -> Vec<Event> {
 
 fn tool_request(message: &Value) -> Option<Event> {
     let request = permission(message)?;
+    let tool_use_id = || read_tool_use_id(&message["request"]);
     if request.name != "AskUserQuestion" {
-        return Some(Event::Permission(request));
+        return Some(Event::Permission { request, tool_use_id: tool_use_id() });
     }
     let questions = request
         .input
         .get("questions")
         .and_then(|questions| Vec::<Question>::deserialize(questions).ok())
         .filter(|questions| (1..=4).contains(&questions.len()) && questions.iter().all(|question| (2..=4).contains(&question.options.len())));
-    let Some(questions) = questions else { return Some(Event::Permission(request)) };
+    let Some(questions) = questions else { return Some(Event::Permission { request, tool_use_id: tool_use_id() }) };
     Some(Event::Question(QuestionRequest { id: request.id, input: request.input, questions }))
 }
 
@@ -256,13 +257,21 @@ fn assistant_block(block: &Value) -> Option<Item> {
     }
 }
 
-fn tool_result(block: &Value) -> Option<Item> {
+fn tool_result(block: &Value, from_helper: bool) -> Option<Event> {
     if block["type"] != "tool_result" {
+        return None;
+    }
+    let tool_use_id = read_tool_use_id(block);
+    if from_helper && tool_use_id.is_none() {
         return None;
     }
     let content = &block["content"];
     let text = content.as_str().or_else(|| blocks(content).filter(|part| part["type"] == "text").find_map(|part| part["text"].as_str()));
-    Some(Item::ToolResult { error: block["is_error"] == true, text: first_line(text.unwrap_or_default()) })
+    Some(Event::ToolResult { tool_use_id, error: block["is_error"] == true, text: text.unwrap_or_default().to_owned(), from_helper })
+}
+
+fn read_tool_use_id(value: &Value) -> Option<String> {
+    value["tool_use_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
 fn permission(message: &Value) -> Option<Permission> {
@@ -301,19 +310,19 @@ pub fn user(text: &str) -> Value {
     json!({"type": "user", "message": {"role": "user", "content": text}})
 }
 
-pub(super) fn permission_response(request: Permission, allow: bool, message: &str) -> Value {
+pub(super) fn permission_response(request: &Permission, allow: bool, message: &str) -> Value {
     let response = if allow { json!({"behavior": "allow", "updatedInput": request.input}) } else { json!({"behavior": "deny", "message": message}) };
-    control_response(request.id, response)
+    control_response(&request.id, response)
 }
 
 pub(super) fn permission_denied(request: Permission, message: &str) -> Value {
-    control_response(request.id, json!({"behavior": "deny", "message": message}))
+    control_response(&request.id, json!({"behavior": "deny", "message": message}))
 }
 
 /// The answer to a request that arrives after its turn ended or was stopped: nothing runs unasked outside a turn, and
 /// Claude Code, which waits for every request, gets its reply.
 pub(super) fn request_ended(id: String, message: &str) -> Value {
-    control_response(id, json!({"behavior": "deny", "message": message}))
+    control_response(&id, json!({"behavior": "deny", "message": message}))
 }
 
 pub(super) fn question_response(mut request: QuestionRequest, answers: Option<&Answers>, message: &str) -> Value {
@@ -323,10 +332,10 @@ pub(super) fn question_response(mut request: QuestionRequest, answers: Option<&A
     } else {
         json!({"behavior": "deny", "message": message})
     };
-    control_response(request.id, response)
+    control_response(&request.id, response)
 }
 
-fn control_response(id: String, response: Value) -> Value {
+fn control_response(id: &str, response: Value) -> Value {
     json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": response}})
 }
 
@@ -351,23 +360,24 @@ mod tests {
     }
 
     #[test]
-    fn tool_results_use_the_first_text_line_of_both_content_shapes() {
+    fn tool_results_keep_the_call_id_error_flag_and_full_text_of_both_content_shapes() {
         let events = parse(
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"Done\nextra"},{"type":"tool_result","is_error":true,"content":[{"type":"image"},{"type":"text","text":"File missing\nextra"}]}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_ok","content":"Done\nextra"},{"type":"tool_result","tool_use_id":"toolu_err","is_error":true,"content":[{"type":"image"},{"type":"text","text":"File missing\nextra"}]}]}}"#,
         );
         assert!(matches!(events.as_slice(), [
-            Event::Item(Item::ToolResult { error: false, text: ok }),
-            Event::Item(Item::ToolResult { error: true, text: err })
-        ] if ok == "Done" && err == "File missing"));
+            Event::ToolResult { tool_use_id: Some(ok_id), error: false, text: ok, from_helper: false },
+            Event::ToolResult { tool_use_id: Some(err_id), error: true, text: err, from_helper: false }
+        ] if ok_id == "toolu_ok" && err_id == "toolu_err" && ok == "Done\nextra" && err == "File missing\nextra"));
     }
 
     #[test]
     fn permission_decisions_correlate_to_the_request_and_allow_preserves_input() -> Result<(), &'static str> {
-        let line = r#"{"type":"control_request","request_id":"permission-1","request":{"subtype":"can_use_tool","tool_name":"Bash","description":"List project files","input":{"command":"ls","timeout":80}}}"#;
+        let line = r#"{"type":"control_request","request_id":"permission-1","request":{"subtype":"can_use_tool","tool_use_id":"toolu_bash","tool_name":"Bash","description":"List project files","input":{"command":"ls","timeout":80}}}"#;
         for allow in [true, false] {
-            let Some(Event::Permission(request)) = parse(line).pop() else { return Err("expected a permission request") };
+            let Some(Event::Permission { request, tool_use_id }) = parse(line).pop() else { return Err("expected a permission request") };
+            assert_eq!(tool_use_id.as_deref(), Some("toolu_bash"));
             assert!(request.name == "Bash" && request.description.contains("List"));
-            let response = permission_response(request, allow, "The user denied this.");
+            let response = permission_response(&request, allow, "The user denied this.");
             assert_eq!(response["response"]["request_id"], "permission-1");
             let answer = &response["response"]["response"];
             if allow {
@@ -432,9 +442,9 @@ mod tests {
             let line = json!({"type": "control_request", "request_id": "question-fallback",
                 "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": input}});
             for allow in [true, false] {
-                let Some(Event::Permission(request)) = parse(&line.to_string()).pop() else { return Err("expected a pending permission") };
+                let Some(Event::Permission { request, .. }) = parse(&line.to_string()).pop() else { return Err("expected a pending permission") };
                 assert_eq!(request.name, "AskUserQuestion");
-                let response = permission_response(request, allow, "The user denied this.");
+                let response = permission_response(&request, allow, "The user denied this.");
                 assert_eq!(response["response"]["request_id"], "question-fallback");
                 let answer = &response["response"]["response"];
                 if allow {

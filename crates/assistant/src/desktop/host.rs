@@ -24,6 +24,11 @@ pub trait App {
     fn deny(request: &Permission) -> Option<&'static str>;
     /// Classify a request after the app-specific denials and the shared no-confirmation fence.
     fn change(request: &Permission) -> Change;
+    /// Resolve a permitted, potentially changing call from its tool result.
+    /// An app can inspect batch step results to account for partial completion.
+    fn tool_changed_document(_request: &Permission, error: bool, _text: &str) -> bool {
+        !error
+    }
     fn fence_reason(reason: Fence) -> &'static str;
     /// These tools display the full JSON input in the approval card.
     fn show_full_input(request: &Permission) -> bool;
@@ -36,7 +41,7 @@ pub trait App {
 
 /// Optional design checks around tool permissions and successful turns.
 pub struct GatePolicy {
-    /// Whether this request creates a document, given whether the host has an active document.
+    /// Whether this request can change a document.
     pub changes_document: fn(&Permission) -> bool,
     pub interview_skill: &'static str,
     pub check_skill: &'static str,

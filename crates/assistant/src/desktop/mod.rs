@@ -76,7 +76,7 @@ struct Submission {
 pub struct Pending {
     pub index: usize,
     pub request: PendingRequest,
-    changes_document: bool,
+    document_change_id: Option<String>,
 }
 
 pub enum PendingRequest {
@@ -493,13 +493,13 @@ impl<A: App> AssistantState<A> {
         if self.turn != Turn::Running {
             return;
         }
-        let Some(Pending { index, request, changes_document }) = self.pending.pop_front() else { return };
+        let Some(Pending { index, request, document_change_id }) = self.pending.pop_front() else { return };
         match (request, reply) {
             (PendingRequest::Permission(request), Reply::Permission(allow)) => {
-                if self.write(ctx, &protocol::permission_response(request, allow, A::LAUNCH.permission_denied)) {
+                if self.write(ctx, &protocol::permission_response(&request, allow, A::LAUNCH.permission_denied)) {
                     self.conversation.decide(index, if allow { Decision::Allow } else { Decision::Deny });
-                    if allow && changes_document {
-                        self.record_document_change();
+                    if allow {
+                        self.track_document_change(document_change_id, request);
                     }
                 } else {
                     self.conversation.dismiss(index);
@@ -521,7 +521,7 @@ impl<A: App> AssistantState<A> {
                     self.conversation.dismiss(index);
                 }
             }
-            (request, _) => self.pending.push_front(Pending { index, request, changes_document }),
+            (request, _) => self.pending.push_front(Pending { index, request, document_change_id }),
         }
         self.focus_request = self.pending.front().map(|pending| pending.index);
         self.focus_message = self.focus_request.is_none();
@@ -655,7 +655,15 @@ impl<A: App> AssistantState<A> {
                 }
                 self.add(ctx, item);
             }
-            Event::Permission(mut request) => {
+            Event::ToolResult { tool_use_id, error, text, from_helper } => {
+                if let Some(id) = tool_use_id {
+                    self.resolve_document_change(&id, error, &text);
+                }
+                if !from_helper {
+                    self.add(ctx, Item::ToolResult { error, text: protocol::first_line(&text) });
+                }
+            }
+            Event::Permission { mut request, tool_use_id } => {
                 if let Some(reason) = A::deny(&request) {
                     if let Some(process) = process
                         && !process.send(&protocol::permission_denied(request, reason))
@@ -681,14 +689,14 @@ impl<A: App> AssistantState<A> {
                     self.refuse_outside_turn(ctx, PendingRequest::Permission(request), process);
                     return;
                 }
-                let changes_document = Self::changes_document(&request);
+                let document_change_id = tool_use_id.filter(|_| Self::changes_document(&request));
                 if let Some(process) = process
                     && routing::can_run_without_confirmation(self.confirmation, A::change(&request))
                 {
-                    if !process.send(&protocol::permission_response(request, true, A::LAUNCH.permission_denied)) {
+                    if !process.send(&protocol::permission_response(&request, true, A::LAUNCH.permission_denied)) {
                         self.send_failed(ctx);
-                    } else if changes_document {
-                        self.record_document_change();
+                    } else {
+                        self.track_document_change(document_change_id, request);
                     }
                     return;
                 }
@@ -702,7 +710,7 @@ impl<A: App> AssistantState<A> {
                     shorten_line(&mut request.description);
                 }
                 let item = Item::Permission { name: request.name.clone(), description: request.description.clone(), decision: None };
-                self.queue_request(ctx, item, PendingRequest::Permission(request), changes_document);
+                self.queue_request(ctx, item, PendingRequest::Permission(request), document_change_id);
             }
             Event::Question(request) => {
                 if self.turn != Turn::Running {
@@ -711,19 +719,19 @@ impl<A: App> AssistantState<A> {
                 }
                 let card = QuestionCard::new(request, &self.redactions);
                 let item = Item::Question { questions: card.prompts.clone(), answers: None, status: QuestionStatus::Pending };
-                self.queue_request(ctx, item, PendingRequest::Question(card), false);
+                self.queue_request(ctx, item, PendingRequest::Question(card), None);
             }
             Event::Result { session_id, error, reply } => self.result(ctx, session_id, error, reply, process),
         }
     }
 
-    fn queue_request(&mut self, ctx: &egui::Context, item: Item, request: PendingRequest, changes_document: bool) {
+    fn queue_request(&mut self, ctx: &egui::Context, item: Item, request: PendingRequest, document_change_id: Option<String>) {
         let index = self.add(ctx, item);
         if self.pending.is_empty() {
             self.focus_request = Some(index);
             self.focus_message = false;
         }
-        self.pending.push_back(Pending { index, request, changes_document });
+        self.pending.push_back(Pending { index, request, document_change_id });
     }
 
     fn remember_session(&mut self, id: Option<String>) {
@@ -1085,7 +1093,7 @@ mod tests {
         let request = || Permission { id: "helper-1".into(), name: "Bash".into(), description: "List files".into(), input: json!({"command": "ls"}) };
         for turn in [Turn::Idle, Turn::Stopping] {
             let mut state = AssistantState { turn, confirmation: super::settings::ConfirmationPolicy::Never, ..AssistantState::default() };
-            state.event(&ctx, Event::Permission(request()), None);
+            state.event(&ctx, Event::Permission { request: request(), tool_use_id: None }, None);
             assert!(state.pending.is_empty(), "no card waits outside a running turn");
             assert!(
                 matches!(state.conversation.items.back(), Some(protocol::Item::Permission { decision: Some(protocol::Decision::Deny), .. })),
@@ -1101,7 +1109,7 @@ mod tests {
         let request = |id: &str| Permission { id: id.into(), name: "Bash".into(), description: "List files".into(), input: json!({"command": "ls"}) };
         let card = |state: &mut AssistantState, id: &str| {
             let index = state.conversation.items.len();
-            state.pending.push_back(Pending { index, request: PendingRequest::Permission(request(id)), changes_document: false });
+            state.pending.push_back(Pending { index, request: PendingRequest::Permission(request(id)), document_change_id: None });
         };
 
         // Stop: the waiting card is refused at once, and the child is replaced when the turn ends.
@@ -1126,7 +1134,7 @@ mod tests {
 
         // A stray request outside a turn is refused and its child replaced.
         let mut state = AssistantState::default();
-        state.event(&ctx, Event::Permission(request("stray-1")), Some(&process));
+        state.event(&ctx, Event::Permission { request: request("stray-1"), tool_use_id: None }, Some(&process));
         assert!(state.restart_process && state.pending.is_empty());
     }
 

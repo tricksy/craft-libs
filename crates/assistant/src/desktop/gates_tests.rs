@@ -47,7 +47,14 @@ impl<const GATED: bool> ConversationTest<GATED> {
     fn permission(&mut self, tool: &str, parent: Option<&str>) {
         self.receive(json!({
             "type": "control_request", "request_id": "test-request", "parent_tool_use_id": parent,
-            "request": {"subtype": "can_use_tool", "tool_name": tool, "input": {}}
+            "request": {"subtype": "can_use_tool", "tool_use_id": tool, "tool_name": tool, "input": {}}
+        }));
+    }
+
+    fn tool_result(&mut self, id: &str, error: bool, text: &str, parent: Option<&str>) {
+        self.receive(json!({
+            "type": "user", "parent_tool_use_id": parent,
+            "message": {"content": [{"type": "tool_result", "tool_use_id": id, "is_error": error, "content": text}]}
         }));
     }
 
@@ -181,12 +188,60 @@ fn legacy_history_can_resume_when_it_contains_the_skill_and_an_answered_card_in_
 }
 
 #[test]
+fn a_failed_allowed_edit_does_not_send_a_check() {
+    let mut test = ConversationTest::<true>::start();
+    test.permission("edit", None);
+    assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+    test.tool_result("read", false, "Read the document.", None);
+    test.tool_result("edit", true, "The document is locked.", None);
+    test.finish(None);
+    assert!(test.state.turn == Turn::Idle);
+    assert_eq!(test.notices(AppWithGates::GATES.unwrap().check_notice), 0);
+    test.assert_no_more_messages();
+}
+
+#[test]
+fn creation_refused_before_the_interview_only_shows_the_interview_notice() {
+    let mut test = ConversationTest::<true>::start();
+    let policy = AppWithGates::GATES.unwrap();
+    test.permission("create", None);
+    assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+    test.assert_create_denied();
+    test.tool_result("create", true, policy.interview_denial, None);
+    test.finish(None);
+    assert!(test.state.turn == Turn::Idle);
+    assert_eq!(test.notices(policy.interview_notice), 1);
+    assert_eq!(test.notices(policy.check_notice), 0);
+    assert_eq!(test.notices(policy.check_warning), 0);
+    test.assert_no_more_messages();
+}
+
+#[test]
+fn a_batch_error_with_a_confirmed_edit_still_sends_the_check() {
+    let mut test = ConversationTest::<true>::start();
+    let policy = AppWithGates::GATES.unwrap();
+    test.permission("batch", None);
+    assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+    test.assert_create_denied();
+    test.tool_result("batch", true, "An edit succeeded before creation was refused.", None);
+    test.finish(None);
+    assert_eq!(test.echoed(), protocol::user(policy.check_prompt));
+    test.skill(policy.check_skill);
+    test.finish(None);
+    assert!(test.state.turn == Turn::Idle);
+    assert_eq!(test.notices(policy.check_notice), 1);
+    assert_eq!(test.notices(policy.check_warning), 0);
+    test.assert_no_more_messages();
+}
+
+#[test]
 fn a_change_sends_the_check_once_and_keeps_the_original_request_and_evidence() {
     let mut test = ConversationTest::<true>::start();
     let policy = AppWithGates::GATES.unwrap();
     let request = test.state.checkpoint_due;
     test.permission("edit", None);
     assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+    test.tool_result("edit", false, "Edited the document.", None);
     test.finish(None);
     assert_eq!(test.echoed(), protocol::user(policy.check_prompt));
     assert!(test.state.turn == Turn::Running);
@@ -203,6 +258,7 @@ fn a_change_sends_the_check_once_and_keeps_the_original_request_and_evidence() {
     test.submit();
     test.permission("edit", None);
     assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+    test.tool_result("edit", false, "Edited the document.", None);
     test.finish(None);
     assert_eq!(test.echoed(), protocol::user(policy.check_prompt));
 }
@@ -216,12 +272,14 @@ fn a_helper_turn_sends_the_check_to_a_fresh_child_resuming_the_same_conversation
     test.skill(policy.interview_skill);
     test.question();
     test.answer(Some(blue()));
-    test.permission("edit", None);
-    assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
     test.receive(json!({
         "type": "assistant",
         "message": {"content": [{"type": "tool_use", "name": "Agent", "input": {}}]}
     }));
+    test.permission("edit", Some("helper"));
+    assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+    test.tool_result("edit", false, "Edited the document.", Some("helper"));
+    assert!(!test.state.conversation.items.iter().any(|item| matches!(item, Item::ToolResult { .. })));
     let checkpoint = test.state.checkpoint_due;
     test.finish(None);
     test.permission("edit", Some("late-helper"));
@@ -258,6 +316,7 @@ fn a_check_accepted_by_the_fresh_child_stays_in_evidence_when_resume_fails() {
     test.state.link_token_file = Some("fixture-token".into());
     test.permission("edit", None);
     assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+    test.tool_result("edit", false, "Edited the document.", None);
     test.receive(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Agent", "input": {}}]}}));
     test.finish(None);
 
@@ -278,16 +337,18 @@ fn a_check_accepted_by_the_fresh_child_stays_in_evidence_when_resume_fails() {
 }
 
 #[test]
-fn the_check_must_follow_the_last_approved_edit() {
+fn the_check_must_follow_the_last_successful_edit() {
     let mut test = ConversationTest::<true>::start();
     let policy = AppWithGates::GATES.unwrap();
     test.permission("edit", None);
     assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+    test.tool_result("edit", false, "Edited the document.", None);
     test.skill(policy.check_skill);
     test.state.confirmation = ConfirmationPolicy::Always;
     test.permission("edit", None);
     test.state.answer(&test.ctx, Reply::Permission(true));
     assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+    test.tool_result("edit", false, "Edited the document again.", None);
     test.finish(None);
     assert_eq!(test.echoed(), protocol::user(policy.check_prompt));
     test.skill(policy.check_skill);
@@ -302,6 +363,7 @@ fn later_check_or_denied_edit_needs_no_automatic_message() {
     let mut test = ConversationTest::<true>::start();
     test.permission("edit", None);
     assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+    test.tool_result("edit", false, "Edited the document.", None);
     test.skill(AppWithGates::GATES.unwrap().check_skill);
     test.state.confirmation = ConfirmationPolicy::Always;
     test.permission("edit", None);
@@ -318,6 +380,7 @@ fn a_stopped_interrupted_or_failed_turn_does_not_send_a_check() {
         let mut test = ConversationTest::<true>::start();
         test.permission("edit", None);
         assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+        test.tool_result("edit", false, "Edited the document.", None);
         if stop {
             test.state.stop(&test.ctx);
             assert_eq!(test.echoed()["request"]["subtype"], "interrupt");

@@ -52,7 +52,7 @@ impl<const GATED: bool> App for FixtureApp<GATED> {
 
     const GATES: Option<GatePolicy> = if GATED {
         Some(GatePolicy {
-            changes_document: |request| matches!(request.name.as_str(), "create" | "edit"),
+            changes_document: |request| matches!(request.name.as_str(), "create" | "edit" | "batch"),
             interview_skill: "fixture:interview",
             check_skill: "fixture:check",
             interview_denial: "Hold creation until the brief is settled.",
@@ -78,7 +78,10 @@ impl<const GATED: bool> App for FixtureApp<GATED> {
         None
     }
     fn change(request: &Permission) -> Change {
-        if GATED && matches!(request.name.as_str(), "create" | "edit") { Change::Major } else { Change::Confirm }
+        if GATED && matches!(request.name.as_str(), "create" | "edit" | "batch") { Change::Major } else { Change::Confirm }
+    }
+    fn tool_changed_document(request: &Permission, error: bool, text: &str) -> bool {
+        !error || (request.name == "batch" && text == "An edit succeeded before creation was refused.")
     }
     fn fence_reason(_: Fence) -> &'static str {
         "Fixture work-folder refusal."
