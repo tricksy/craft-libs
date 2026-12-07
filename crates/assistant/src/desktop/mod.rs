@@ -37,6 +37,7 @@ use self::history::HistoryPane;
 use self::process::{Launch, Output, Process, Redactions};
 use self::protocol::{Answers, Decision, Event, Item, Model, QuestionStatus};
 use self::question::QuestionCard;
+use self::routing::FenceOutcome;
 use self::store::{Conversation, History};
 
 /// The app's current agent bridge. Launch flags select the packaged launcher token.
@@ -709,10 +710,14 @@ impl<A: App> AssistantState<A> {
                     }
                     return;
                 }
-                if self.confirmation == ConfirmationPolicy::Never
-                    && let Some(reason) = routing::fence(&request, self.write_dir.as_deref()).map(A::fence_reason)
-                {
+                let fence = if self.confirmation == ConfirmationPolicy::Never {
+                    routing::check_fence(&request, self.write_dir.as_deref())
+                } else {
+                    FenceOutcome::Allow
+                };
+                if let FenceOutcome::Deny(fence) = fence {
                     // Shown as a refused step, so the person sees what was stopped and why.
+                    let reason = A::fence_reason(fence);
                     let item = Item::Permission { name: request.name.clone(), description: reason.to_owned(), decision: Some(Decision::Deny) };
                     if let Some(process) = process
                         && !process.send(&protocol::permission_denied(request, reason))
@@ -728,6 +733,7 @@ impl<A: App> AssistantState<A> {
                 }
                 let document_change_id = tool_use_id.filter(|_| Self::changes_document(&request));
                 if let Some(process) = process
+                    && fence == FenceOutcome::Allow
                     && routing::can_run_without_confirmation(self.confirmation, A::change(&request))
                 {
                     if !process.send(&protocol::permission_response(&request, true, A::LAUNCH.permission_denied)) {
@@ -1137,6 +1143,36 @@ mod tests {
                 "the person sees the step was refused"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_asks_for_opaque_commands_and_responds_immediately_to_clear_ones() {
+        let ctx = egui::Context::default();
+        let process = Process::echo(&ctx).unwrap();
+        let mut state = AssistantState { turn: Turn::Running, confirmation: super::settings::ConfirmationPolicy::Never, ..AssistantState::default() };
+        let request = |command: &str| Permission {
+            id: command.into(),
+            name: "Bash".into(),
+            description: "Run a command".into(),
+            input: json!({"command": command}),
+        };
+        let opaque = request("cmd=rm; $cmd -rf build");
+        state.event(&ctx, Event::Permission { request: opaque, tool_use_id: None }, Some(&process));
+        assert_eq!(state.pending.len(), 1);
+        assert!(matches!(state.conversation.items.back(), Some(protocol::Item::Permission { decision: None, .. })));
+
+        let denied = request(r"r\m -rf build");
+        let expected = protocol::permission_denied(request(r"r\m -rf build"), "Fixture work-folder refusal.");
+        state.event(&ctx, Event::Permission { request: denied, tool_use_id: None }, Some(&process));
+        assert_eq!(process.echoed(), expected);
+        assert!(matches!(state.conversation.items.back(), Some(protocol::Item::Permission { decision: Some(protocol::Decision::Deny), .. })));
+
+        let allowed = request("ls -la");
+        let expected = protocol::permission_response(&allowed, true, "");
+        state.event(&ctx, Event::Permission { request: allowed, tool_use_id: None }, Some(&process));
+        assert_eq!(process.echoed(), expected);
+        assert_eq!(state.pending.len(), 1, "only the opaque request needs a person’s decision");
     }
 
     #[cfg(unix)]
