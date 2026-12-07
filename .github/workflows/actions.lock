@@ -50,6 +50,9 @@ workflows:
         - 'dtolnay/rust-toolchain@stable'
         - 'step-security/harden-runner@v2.22.4'
     '.github/workflows/full-validation.yml': []
+    '.github/workflows/gitleaks.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'step-security/harden-runner@v2.22.4'
     '.github/workflows/house-rules.yml': []
     '.github/workflows/jpeg.yml':
         - 'actions/checkout@v7.0.1'
