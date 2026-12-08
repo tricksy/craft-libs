@@ -17,7 +17,7 @@ mod fixtures;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
-pub use host::{App, Canvas, GatePolicy, Knowledge, LaunchPolicy, NoKnowledge, PaneText, Style, TurnEvidence};
+pub use host::{App, Canvas, EmbeddedPlugin, GatePolicy, Knowledge, LaunchPolicy, NoKnowledge, PaneText, Style, TurnEvidence};
 pub use process::{ClaudeJob, JobEvent, McpServer, StartError, configured_stdio_server, find_claude, sibling_cli};
 #[cfg(feature = "test-support")]
 pub use process::{TestLaunch, test_launch_arguments};

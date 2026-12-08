@@ -1,11 +1,12 @@
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{
-    App, AssistantState, Change, Fence, GatePolicy, Knowledge, LaunchPolicy, McpServer, PaneText, Permission, StartError, Style, TurnEvidence,
+    App, AssistantState, Change, EmbeddedPlugin, Fence, GatePolicy, Knowledge, LaunchPolicy, McpServer, PaneText, Permission, StartError, Style,
+    TurnEvidence,
 };
 
-pub(super) struct FixtureApp<const GATED: bool>;
+pub(super) struct FixtureApp<const GATED: bool, const WITH_PLUGINS: bool = false>;
 pub(super) type Fixture = FixtureApp<false>;
 pub(super) type State = AssistantState<Fixture>;
 
@@ -23,7 +24,7 @@ impl Knowledge for FixtureKnowledge {
     fn quit(&mut self) {}
 }
 
-impl<const GATED: bool> App for FixtureApp<GATED> {
+impl<const GATED: bool, const WITH_PLUGINS: bool> App for FixtureApp<GATED, WITH_PLUGINS> {
     type Knowledge = FixtureKnowledge;
 
     const TEXT: PaneText = PaneText {
@@ -65,8 +66,31 @@ impl<const GATED: bool> App for FixtureApp<GATED> {
         None
     };
 
-    fn extra_servers(_: &Path, _: Option<&Path>, _: &FixtureKnowledge) -> Result<Vec<McpServer>, StartError> {
-        Ok(Vec::new())
+    fn plugin_folders(executable: &Path) -> Vec<PathBuf> {
+        if WITH_PLUGINS { vec![executable.with_file_name("filesystem-plugin")] } else { Vec::new() }
+    }
+    fn embedded_plugins() -> &'static [EmbeddedPlugin] {
+        if WITH_PLUGINS {
+            &[
+                EmbeddedPlugin { prefix: "fixture-first-", files: &[("skill.md", "first embedded plugin")] },
+                EmbeddedPlugin { prefix: "fixture-second-", files: &[("skill.md", "second embedded plugin")] },
+            ]
+        } else {
+            &[]
+        }
+    }
+    fn extra_servers(cli: &Path, plugin: Option<&Path>, _: &FixtureKnowledge) -> Result<Vec<McpServer>, StartError> {
+        if !WITH_PLUGINS {
+            return Ok(Vec::new());
+        }
+        let plugin = plugin.expect("app plugin folder");
+        assert_eq!(std::fs::read_to_string(plugin.join("skill.md")).map_err(StartError::Launch)?, "first embedded plugin");
+        Ok(vec![McpServer {
+            name: "fixture-extra".into(),
+            entry: serde_json::json!({"command": cli.to_string_lossy(), "args": [plugin.to_string_lossy()]}),
+            private: false,
+            redactions: Vec::new(),
+        }])
     }
     fn allowed_tools(_: &FixtureKnowledge) -> Cow<'static, str> {
         "Skill,Agent,Task".into()

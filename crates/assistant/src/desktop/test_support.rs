@@ -72,7 +72,7 @@ impl<A: App> AssistantState<A> {
             command.args(["/d", "/c", "pause"]);
             command
         };
-        self.process = Some(super::Process::spawn(child, port, protocol::Model::Sonnet, None, &[], ctx)?);
+        self.process = Some(super::Process::spawn(child, port, protocol::Model::Sonnet, Vec::new(), &[], ctx)?);
         Ok(())
     }
     pub fn test_terminate(&mut self) -> std::io::Result<()> {

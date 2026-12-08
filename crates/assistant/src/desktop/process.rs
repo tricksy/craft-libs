@@ -104,7 +104,7 @@ pub(super) struct Process {
     reader_count: usize,
     exited: Option<(ExitStatus, Instant)>,
     _private_mcp_config: Option<NamedTempFile>,
-    _shared_plugin: Option<TempDir>,
+    _plugins: Vec<TempDir>,
 }
 
 pub(super) struct Launch<'a> {
@@ -129,14 +129,13 @@ impl Process {
         let app_plugins = A::plugin_folders(&exe);
         cli.to_str().ok_or(StartError::MissingBridge)?;
         absolute_token_file.to_str().ok_or(StartError::TokenFile)?;
-        let servers = A::extra_servers(&cli, app_plugins.first().map(PathBuf::as_path), knowledge)?;
+        let (plugins, folders) = plugin::prepare(A::embedded_plugins(), app_plugins).map_err(StartError::Launch)?;
+        let servers = A::extra_servers(&cli, folders.get(1).map(PathBuf::as_path), knowledge)?;
         let config = mcp_config(&cli, &absolute_token_file, launch.port, A::LAUNCH.server_name, servers, &mut redactions)?;
 
-        let (shared_plugin, folders) = plugin::prepare(app_plugins).map_err(StartError::Launch)?;
         let mut command = Command::new(claude);
         command.args(arguments(&launch, &A::LAUNCH, &A::allowed_tools(knowledge), &folders, config.argument())).current_dir(directory);
-        let mut process =
-            Self::spawn(command, launch.port, launch.model, Some(shared_plugin), A::LAUNCH.removed_environment, ctx).map_err(StartError::Launch)?;
+        let mut process = Self::spawn(command, launch.port, launch.model, plugins, A::LAUNCH.removed_environment, ctx).map_err(StartError::Launch)?;
         if let McpConfig::Private(file) = config {
             process._private_mcp_config = Some(file);
         }
@@ -176,7 +175,7 @@ impl Process {
             ])
             .env("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "1")
             .current_dir(directory);
-        let process = Self::spawn(command, 0, Model::Haiku, None, policy.removed_environment, ctx).map_err(StartError::Launch)?;
+        let process = Self::spawn(command, 0, Model::Haiku, Vec::new(), policy.removed_environment, ctx).map_err(StartError::Launch)?;
         if !process.send(&protocol::user(text)) {
             return Err(StartError::Launch(missing_pipe()));
         }
@@ -187,7 +186,7 @@ impl Process {
         mut command: Command,
         port: u16,
         model: Model,
-        shared_plugin: Option<TempDir>,
+        plugins: Vec<TempDir>,
         removed_environment: &[&str],
         ctx: &egui::Context,
     ) -> io::Result<Self> {
@@ -201,14 +200,14 @@ impl Process {
         let mut process = Self {
             port,
             model,
-            has_design_skills: shared_plugin.is_some(),
+            has_design_skills: !plugins.is_empty(),
             child,
             stdin,
             output,
             reader_count: 2,
             exited: None,
             _private_mcp_config: None,
-            _shared_plugin: shared_plugin,
+            _plugins: plugins,
         };
         process.connect_pipes(input, &send, ctx)?;
         Ok(process)
@@ -228,7 +227,7 @@ impl Process {
     /// A child that echoes every message back, standing in for Claude Code in tests.
     #[cfg(all(test, unix))]
     pub(super) fn echo(ctx: &egui::Context) -> io::Result<Self> {
-        Self::spawn(Command::new("cat"), 0, Model::Sonnet, None, &[], ctx)
+        Self::spawn(Command::new("cat"), 0, Model::Sonnet, Vec::new(), &[], ctx)
     }
 
     pub(super) fn send(&self, message: &Value) -> bool {
@@ -501,7 +500,7 @@ pub enum JobEvent {
 
 impl ClaudeJob {
     pub fn start(command: Command, removed_environment: &[&str], input: &str, ctx: &egui::Context) -> Result<Self, StartError> {
-        let process = Process::spawn(command, 0, Model::Haiku, None, removed_environment, ctx).map_err(StartError::Launch)?;
+        let process = Process::spawn(command, 0, Model::Haiku, Vec::new(), removed_environment, ctx).map_err(StartError::Launch)?;
         if !process.send(&protocol::user(input)) {
             return Err(StartError::Launch(missing_pipe()));
         }
@@ -527,15 +526,15 @@ impl ClaudeJob {
     }
 }
 
-/// Launch arguments for tests. The shared plugin and any private MCP config live as long as this value.
-#[cfg(feature = "test-support")]
+/// Launch arguments for tests. Embedded plugins and any private MCP config live as long as this value.
+#[cfg(any(test, feature = "test-support"))]
 pub struct TestLaunch {
     args: Vec<OsString>,
     _config: McpConfig,
-    _shared_plugin: TempDir,
+    _plugins: Vec<TempDir>,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 impl std::ops::Deref for TestLaunch {
     type Target = [OsString];
 
@@ -544,7 +543,7 @@ impl std::ops::Deref for TestLaunch {
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn test_launch_arguments<A: App>(
     port: u16,
     token_file: &Path,
@@ -554,12 +553,12 @@ pub fn test_launch_arguments<A: App>(
 ) -> Result<TestLaunch, StartError> {
     let launch = Launch { port, token_file, directory: None, resume: None, model: Model::Sonnet };
     let app_plugins = A::plugin_folders(executable);
-    let servers = A::extra_servers(cli, app_plugins.first().map(PathBuf::as_path), knowledge)?;
+    let (plugins, folders) = plugin::prepare(A::embedded_plugins(), app_plugins).map_err(StartError::Launch)?;
+    let servers = A::extra_servers(cli, folders.get(1).map(PathBuf::as_path), knowledge)?;
     let mut redactions = Redactions::new(A::TEXT.translate);
     let config = mcp_config(cli, token_file, port, A::LAUNCH.server_name, servers, &mut redactions)?;
-    let (shared_plugin, folders) = plugin::prepare(app_plugins).map_err(StartError::Launch)?;
     let args = arguments(&launch, &A::LAUNCH, &A::allowed_tools(knowledge), &folders, config.argument());
-    Ok(TestLaunch { args, _config: config, _shared_plugin: shared_plugin })
+    Ok(TestLaunch { args, _config: config, _plugins: plugins })
 }
 
 fn executable_name(base: &str) -> OsString {
@@ -599,7 +598,7 @@ fn is_executable(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixtures::Fixture;
+    use super::super::fixtures::{Fixture, FixtureApp};
     use super::*;
 
     #[test]
@@ -691,13 +690,43 @@ mod tests {
         let app_plugin = PathBuf::from("/editor/Studio App/Resources/assistant-plugin");
         let launch = Launch { port: 49324, token_file, directory: None, resume: None, model: Model::Sonnet };
         for apps in [vec![app_plugin.clone()], Vec::new()] {
-            let (shared, folders) = plugin::prepare(apps.clone())?;
+            let (dirs, folders) = plugin::prepare(&[], apps.clone())?;
             let args = arguments(&launch, &<Fixture as App>::LAUNCH, "Skill,Agent,Task", &folders, OsStr::new(r#"{"mcpServers":{}}"#));
             let plugins: Vec<_> = args.windows(2).filter(|pair| pair[0] == "--plugin-dir").map(|pair| Path::new(&pair[1])).collect();
-            assert_eq!(plugins.first().copied(), Some(shared.path()));
+            assert_eq!(plugins.first().copied(), Some(dirs[0].path()));
             assert_eq!(plugins[1..], apps);
             assert!(args.windows(2).any(|pair| pair[0] == "--allowedTools" && pair[1] == "Skill,Agent,Task"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn launch_materializes_app_plugins_in_order_before_configuring_extra_servers() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let filesystem = root.path().join("filesystem-plugin");
+        std::fs::create_dir(&filesystem)?;
+        let launch = test_launch_arguments::<FixtureApp<false, true>>(
+            49324,
+            &root.path().join("control.token"),
+            &root.path().join("fixture-cli"),
+            &root.path().join("fixture"),
+            &Default::default(),
+        )
+        .expect("launch arguments");
+
+        let paths: Vec<_> = launch.windows(2).filter(|pair| pair[0] == "--plugin-dir").map(|pair| PathBuf::from(&pair[1])).collect();
+        let [shared, first, second, external] = paths.as_slice() else { panic!("expected four plugin folders") };
+        assert!(shared.join("skills/design-check/SKILL.md").is_file());
+        assert_eq!(std::fs::read_to_string(first.join("skill.md"))?, "first embedded plugin");
+        assert_eq!(std::fs::read_to_string(second.join("skill.md"))?, "second embedded plugin");
+        assert_eq!(external, &filesystem);
+        let config = launch.windows(2).find(|pair| pair[0] == "--mcp-config").expect("MCP config");
+        let config: Value = serde_json::from_str(config[1].to_str().expect("JSON argument"))?;
+        assert_eq!(config["mcpServers"]["fixture-extra"]["args"][0].as_str(), first.to_str());
+
+        drop(launch);
+        assert!(!shared.exists() && !first.exists() && !second.exists());
+        assert!(filesystem.is_dir());
         Ok(())
     }
 
@@ -706,12 +735,12 @@ mod tests {
     fn shared_plugin_is_available_to_the_child_and_removed_on_process_drop() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let (shared, _) = plugin::prepare(Vec::new())?;
-        let path = shared.path().to_owned();
+        let (dirs, folders) = plugin::prepare(&[], Vec::new())?;
+        let path = &folders[0];
         assert_eq!(path.metadata()?.permissions().mode() & 0o077, 0);
         let mut command = Command::new("cat");
         command.arg(path.join(".claude-plugin/plugin.json"));
-        let process = Process::spawn(command, 49324, Model::Sonnet, Some(shared), &[], &egui::Context::default())?;
+        let process = Process::spawn(command, 49324, Model::Sonnet, dirs, &[], &egui::Context::default())?;
         let Output::Stdout(first_line) = process.output.recv_timeout(Duration::from_secs(5)).expect("child output") else {
             panic!("expected plugin manifest from child");
         };

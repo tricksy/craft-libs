@@ -7,6 +7,13 @@ use serde_json::Value;
 use super::{Change, Fence, McpServer, Permission, StartError};
 use crate::Translate;
 
+/// An app-specific plugin embedded in the binary and materialized into a private temporary directory for the assistant process.
+#[derive(Clone, Copy)]
+pub struct EmbeddedPlugin {
+    pub prefix: &'static str,
+    pub files: &'static [(&'static str, &'static str)],
+}
+
 /// Application policy and services used by the desktop conversation pane.
 pub trait App {
     type Knowledge: Knowledge;
@@ -17,9 +24,13 @@ pub trait App {
     const GATES: Option<GatePolicy> = None;
     const SETUP_CHECKS_CODEX: bool = true;
 
-    /// App plugins, in load order after the embedded studio-design plugin.
+    /// App plugin folders, in load order after the shared and embedded app plugins.
     fn plugin_folders(_executable: &Path) -> Vec<PathBuf> {
         Vec::new()
+    }
+    /// Embedded app plugins, materialized in load order after the shared `studio-design` plugin and before `plugin_folders`.
+    fn embedded_plugins() -> &'static [EmbeddedPlugin] {
+        &[]
     }
     /// `plugin` is the first app plugin folder, if one is supplied.
     fn extra_servers(cli: &Path, plugin: Option<&Path>, knowledge: &Self::Knowledge) -> Result<Vec<McpServer>, StartError>;

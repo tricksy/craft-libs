@@ -1,10 +1,12 @@
-//! Materialize the embedded design plugin within the assistant process's lifetime.
+//! Materialize embedded plugins within the assistant process's lifetime.
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf, is_separator};
 
 use tempfile::{Builder, TempDir};
+
+use super::EmbeddedPlugin;
 
 const FILES: &[(&str, &str)] = &[
     (".claude-plugin/plugin.json", include_str!("../../plugin/.claude-plugin/plugin.json")),
@@ -18,22 +20,51 @@ const FILES: &[(&str, &str)] = &[
     ("skills/visual-design/SKILL.md", include_str!("../../plugin/skills/visual-design/SKILL.md")),
 ];
 
-pub(super) fn prepare(mut app_plugins: Vec<PathBuf>) -> io::Result<(TempDir, Vec<PathBuf>)> {
+fn materialize(prefix: &str, files: &[(&str, &str)]) -> io::Result<TempDir> {
     let mut builder = Builder::new();
-    builder.prefix("studio-design-");
+    builder.prefix(prefix);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    let shared = builder.tempdir()?;
-    for (relative, content) in FILES {
-        let path = shared.path().join(relative);
+    let dir = builder.tempdir()?;
+    for (relative, content) in files {
+        if relative.is_empty()
+            || Path::new(relative).components().any(|part| !matches!(part, Component::Normal(_)))
+            || relative.split(is_separator).any(|part| part == ".")
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "plugin file path must be relative"));
+        }
+        let path = dir.path().join(relative);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::write(path, content)?;
     }
-    app_plugins.insert(0, shared.path().to_owned());
-    Ok((shared, app_plugins))
+    Ok(dir)
+}
+
+pub(super) fn prepare(embedded: &[EmbeddedPlugin], app_plugins: Vec<PathBuf>) -> io::Result<(Vec<TempDir>, Vec<PathBuf>)> {
+    let mut dirs = vec![materialize("studio-design-", FILES)?];
+    for plugin in embedded {
+        dirs.push(materialize(plugin.prefix, plugin.files)?);
+    }
+    let mut folders: Vec<_> = dirs.iter().map(|dir| dir.path().to_owned()).collect();
+    folders.extend(app_plugins);
+    Ok((dirs, folders))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EmbeddedPlugin, io, prepare};
+
+    #[test]
+    fn rejects_unsafe_file_paths() {
+        for files in [&[("../escape", "")], &[("/abs/path", "")], &[("", "")], &[(".", "")], &[("skills/./SKILL.md", "")]] {
+            let plugin = EmbeddedPlugin { prefix: "invalid-plugin-", files };
+            let error = prepare(&[plugin], Vec::new()).expect_err("invalid embedded path");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{files:?}");
+        }
+    }
 }
