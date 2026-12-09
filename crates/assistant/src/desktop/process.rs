@@ -21,6 +21,7 @@ use crate::Translate;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const VISUAL_DESIGN_DEFAULTS: &str = include_str!("../../plugin/visual-design-defaults.md");
 
 #[derive(Debug)]
 pub enum StartError {
@@ -466,10 +467,9 @@ fn arguments(launch: &Launch<'_>, policy: &LaunchPolicy, allowed: &str, plugins:
     .map(OsString::from)
     .collect();
     args.push(config.to_owned());
+    let system_prompt = format!("{}\n\n{VISUAL_DESIGN_DEFAULTS}", policy.system_prompt);
     args.extend(
-        ["--settings", policy.control_settings, "--allowedTools", allowed, "--append-system-prompt", policy.system_prompt]
-            .into_iter()
-            .map(OsString::from),
+        ["--settings", policy.control_settings, "--allowedTools", allowed, "--append-system-prompt", &system_prompt].into_iter().map(OsString::from),
     );
     for plugin in plugins {
         args.extend([OsString::from("--plugin-dir"), plugin.as_os_str().to_owned()]);
@@ -613,6 +613,10 @@ mod tests {
             let value_of = |flag: &str| args.windows(2).find(|pair| pair[0] == flag).and_then(|pair| pair[1].to_str());
             assert_eq!(value_of("--resume"), resume);
             assert_eq!(value_of("--model"), Some("opus"));
+            let prompt = value_of("--append-system-prompt").ok_or("no appended system prompt")?;
+            assert!(prompt.starts_with(<Fixture as App>::LAUNCH.system_prompt));
+            assert_eq!(prompt.matches(VISUAL_DESIGN_DEFAULTS).count(), 1);
+            assert_eq!(args.iter().filter(|arg| *arg == "--append-system-prompt").count(), 1);
             let config: Value = serde_json::from_str(value_of("--mcp-config").ok_or("no MCP config")?).map_err(|_| "invalid MCP config")?;
             let server = &config["mcpServers"]["ai-cursor-studio"];
             assert_eq!(server["command"].as_str(), cli.to_str());

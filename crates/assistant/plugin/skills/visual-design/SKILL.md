@@ -8,6 +8,7 @@ description: Use for any layout, composition, typography, colour or "make it loo
 Before asking, check `knowledge_index` if available, read the relevant pages, apply remembered preferences unless the current request says otherwise, and briefly say which ones you applied.
 
 Work on the open document with the ai-cursor-studio tools. Reply in the person's language.
+Apply the Studio visual design defaults in the system prompt throughout this workflow.
 
 ## Before you change anything
 
@@ -63,6 +64,7 @@ Work on the open document with the ai-cursor-studio tools. Reply in the person's
 
 ## Colour
 
+- For a printed piece, consider the paper and ink colours when choosing a base and accent.
 - Sample colours from the image with the tools; do not guess hex values by eye.
 - Roughly 60% dominant, 30% secondary, 10% accent. One accent colour.
 - Keep saturation in check; fully saturated colours over large areas look cheap.
@@ -98,16 +100,6 @@ Work on the open document with the ai-cursor-studio tools. Reply in the person's
   one look) with a layout and look chosen for this brief. Copy its layout or look only when the
   person asks for the same format or a matching series; ask in `design-interview` when unclear.
 - When the piece carries a puzzle, design and verify the puzzle before laying it out.
-
-## Defaults that make work look machine-made (avoid)
-
-- Everything centred and symmetrical by habit. Use asymmetry when the image allows it.
-- Three equal cards or columns as the only layout idea.
-- Gradient text, glow on everything, glassy panels, random sparkles.
-- Beige, brass and dark red as the automatic "premium" palette.
-- Long dashes (—) in headlines; stacked decorative labels such as "001 ·".
-- Invented badges, fake ratings or "trusted by" lines. Never put claims on an image that the
-  person did not give you.
 
 ## Finish
 

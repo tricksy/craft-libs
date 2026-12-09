@@ -61,6 +61,7 @@ while one remains.
 ## Check readiness and recheck fixes
 
 - Verify document size and export format for the destination. Use PNG for flat artwork or text and JPEG or WebP for photos when the destination accepts them.
+- Apply the Studio visual design defaults in the system prompt to the fresh render.
 - Check margins for text and logos against known safe areas. In the absence of a specified safe area, use about 5% of the short side as a design guide. Sample text and the background it actually sits on when measurement is possible. Aim for 4.5:1 for ordinary text and 3:1 for very large text. Report measured values only when verified.
 - Compare names, dates, prices, spelling and URLs with the supplied copy. Check line breaks and overflow. Inspect layers for stray content, check that original artwork remains intact where you have evidence and that adjustments can be undone.
 - Zoom into each decoration that holds or joins something (tape, pins, clips, frames, shadows) and check that it touches what it holds; a strip of tape that stops short of the paper is a visible slip.
