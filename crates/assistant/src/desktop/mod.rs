@@ -920,9 +920,13 @@ impl<A: App> AssistantState<A> {
         // The canvas is recorded in the pass that took the submission, before the person can switch documents or
         // edit while a model is still being chosen.
         if let Some(request) = self.capture_due.take() {
-            self.captured = match self.active_document {
-                None => Some(Checkpoint::NoDocument),
-                Some(doc) => canvas.capture_snapshot(&request).map(|snapshot| Checkpoint::Snapshot { doc, snapshot }),
+            self.captured = if canvas.supports_checkpoints() {
+                match self.active_document {
+                    None => Some(Checkpoint::NoDocument),
+                    Some(doc) => canvas.capture_snapshot(&request).map(|snapshot| Checkpoint::Snapshot { doc, snapshot }),
+                }
+            } else {
+                None
             };
         }
         if let Some(index) = self.checkpoint_due.take()
@@ -1118,8 +1122,84 @@ mod tests {
     use serde_json::json;
 
     use super::fixtures::State as AssistantState;
-    use super::{Pending, PendingRequest, Turn, process::Process, protocol};
+    use super::{Canvas, Pending, PendingRequest, Turn, process::Process, protocol};
     use protocol::{Event, Permission};
+
+    struct EmptyCanvas;
+
+    impl Canvas for EmptyCanvas {
+        fn document_ids(&self) -> Vec<u64> {
+            Vec::new()
+        }
+
+        fn active_document(&self) -> Option<u64> {
+            None
+        }
+
+        fn capture_snapshot(&mut self, _: &str) -> Option<u64> {
+            panic!("no document to capture");
+        }
+
+        fn delete_snapshot(&mut self, _: u64) {
+            panic!("no snapshot to delete");
+        }
+
+        fn restore_snapshot(&mut self, _: u64) -> Result<Option<(u64, u64)>, String> {
+            panic!("no snapshot to restore");
+        }
+
+        fn history_row_in_effect(&self, _: u64, _: u64) -> Option<bool> {
+            None
+        }
+    }
+
+    struct CanvasWithoutCheckpoints;
+
+    impl Canvas for CanvasWithoutCheckpoints {
+        fn document_ids(&self) -> Vec<u64> {
+            EmptyCanvas.document_ids()
+        }
+
+        fn active_document(&self) -> Option<u64> {
+            EmptyCanvas.active_document()
+        }
+
+        fn supports_checkpoints(&self) -> bool {
+            false
+        }
+
+        fn capture_snapshot(&mut self, request: &str) -> Option<u64> {
+            EmptyCanvas.capture_snapshot(request)
+        }
+
+        fn delete_snapshot(&mut self, snapshot: u64) {
+            EmptyCanvas.delete_snapshot(snapshot);
+        }
+
+        fn restore_snapshot(&mut self, snapshot: u64) -> Result<Option<(u64, u64)>, String> {
+            EmptyCanvas.restore_snapshot(snapshot)
+        }
+
+        fn history_row_in_effect(&self, doc: u64, row: u64) -> Option<bool> {
+            EmptyCanvas.history_row_in_effect(doc, row)
+        }
+    }
+
+    fn capture_before_a_request_without_a_document(canvas: &mut impl Canvas) -> Option<super::Restore> {
+        let ctx = egui::Context::default();
+        let mut state = AssistantState { capture_due: Some("Draw waves".into()), ..AssistantState::default() };
+        state.sync_canvas(&ctx, canvas);
+        let index = state.add(&ctx, protocol::Item::User { text: "Draw waves".into() });
+        state.checkpoint_due = Some(index);
+        state.sync_canvas(&ctx, canvas);
+        state.restore_state(index)
+    }
+
+    #[test]
+    fn a_canvas_without_checkpoint_support_offers_no_restore_for_a_request_without_a_document() {
+        assert_eq!(capture_before_a_request_without_a_document(&mut CanvasWithoutCheckpoints), None);
+        assert_eq!(capture_before_a_request_without_a_document(&mut EmptyCanvas), Some(super::Restore::NoDocument));
+    }
 
     #[test]
     fn background_commands_and_helpers_retire_the_child_but_foreground_commands_do_not() {

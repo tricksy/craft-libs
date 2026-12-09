@@ -88,7 +88,7 @@ pub struct AboutInfo {
     pub links: Vec<AboutLink>,
     /// The faint last line naming what the application is built with.
     pub built_with: Label,
-    /// The application's mark, at the start of the About tab's header row.
+    /// The application's bitmap icon, shown in the centred and column layouts when no SVG mark is provided.
     pub icon: Option<Arc<egui::ColorImage>>,
 }
 
@@ -143,7 +143,7 @@ impl AboutInfo {
         self
     }
 
-    /// The application's mark, shown at the start of the About tab's header row.
+    /// The application's bitmap icon, used when no SVG mark is provided.
     #[must_use]
     pub fn icon(mut self, image: Arc<egui::ColorImage>) -> Self {
         self.icon = Some(image);

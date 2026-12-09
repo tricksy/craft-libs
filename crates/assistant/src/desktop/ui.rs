@@ -116,19 +116,21 @@ impl<A: App> AssistantState<A> {
                 let idle = self.turn == Turn::Idle;
                 let current = self.settings.model;
                 let routed = self.process.as_ref().filter(|_| matches!(self.turn, Turn::Running | Turn::Stopping)).map(|process| process.model);
-                let unasked = self.settings.confirmation == ConfirmationPolicy::Never;
-                let (picked, ()) = egui::containers::Sides::new().shrink_right().show(
+                if self.settings.confirmation == ConfirmationPolicy::Never {
+                    // Always in view while on, in words as well as colour, since the setting is saved.
+                    ui.add(egui::Label::new(RichText::new(tokens.translate("Runs without asking")).color(tokens.warning)).wrap()).on_hover_text(
+                        tokens.translate(
+                            "Steps run without a card. sudo, recursive deletes, pushing with git, downloaded scripts, disk tools and writing outside the work folder are still refused. Change it in Preferences › AI Assistant.",
+                        ),
+                    );
+                }
+                // Sides draws the button first to give it room. Keep the picker first in Tab order.
+                let ctx = ui.ctx().clone();
+                let picker_slot = ui.scope_id().with("model-picker");
+                focus::reserve_slot(&ctx, picker_slot);
+                let (picked, ()) = egui::containers::Sides::new().shrink_left().show(
                     ui,
-                    |ui| {
-                        let picked = model_picker(tokens, ui, current, routed, idle);
-                        if unasked {
-                            // Always in view while on, in words as well as colour, since the setting is saved.
-                            ui.label(RichText::new(tokens.translate("Runs without asking")).color(tokens.warning)).on_hover_text(tokens.translate(
-                                "Steps run without a card. sudo, recursive deletes, pushing with git, downloaded scripts, disk tools and writing outside the work folder are still refused. Change it in Preferences › AI Assistant."
-                            ));
-                        }
-                        picked
-                    },
+                    |ui| focus::fill_slot(&ctx, picker_slot, || model_picker(tokens, ui, current, routed, idle)),
                     |ui| {
                         if idle {
                             let ready = bridge.is_some() && self.setup.ready() && !self.draft.trim().is_empty();
@@ -375,6 +377,14 @@ fn tool_run(
     };
     let (open, pressed) = match undo {
         Undo::None | Undo::Undone => (disclosure(ui, tokens, id, &label, Look::Row(mark)), false),
+        Undo::Offer(restore) if ui.available_width() < 300.0 => {
+            ui.vertical(|ui| {
+                let open = disclosure(ui, tokens, id, &label, Look::Row(mark));
+                let pressed = ui.with_layout(Layout::right_to_left(Align::Center), |ui| restore_button(tokens, ui, restore)).inner;
+                (open, pressed)
+            })
+            .inner
+        }
         Undo::Offer(restore) => {
             // One row tall: the button at the reading end, the work row's toggle in the rest of the line.
             let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
@@ -904,4 +914,76 @@ fn answered_question(ui: &mut Ui, tokens: &Style, questions: &[Question], answer
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::accesskit::Role;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT as _, Queryable};
+
+    use super::super::Checkpoint;
+    use super::super::fixtures::{State, style};
+    use super::super::setup::Auth;
+    use super::{Bridge, ConfirmationPolicy, Item, Model, ModelChoice, Turn};
+
+    const NARROW_PANE: egui::Vec2 = egui::vec2(220.0, 600.0);
+
+    #[test]
+    fn the_restore_button_stands_below_the_work_row_in_a_narrow_pane() {
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        let index = state.add(&ctx, Item::User { text: "Draw waves".into() });
+        state.add(&ctx, Item::Model { model: Model::Sonnet });
+        state.add(&ctx, Item::Tool { name: "draw".into(), input: "{}".into() });
+        state.add(&ctx, Item::ToolResult { error: false, text: "ok".into() });
+        state.checkpoints.insert(index, Checkpoint::NoDocument);
+
+        let tokens = style();
+        let mut harness = Harness::builder().with_size(NARROW_PANE).build_ui_state(|ui, state| state.transcript(ui, &tokens), state);
+        harness.run_steps(2);
+        let work = harness
+            .get_by(|node| {
+                node.role() == Role::Button && node.label().is_some_and(|label| label.contains("Work: 1 step") && label.ends_with("Sonnet"))
+            })
+            .rect();
+        let restore =
+            harness.get_by(|node| node.role() == Role::Button && node.label().is_some_and(|label| label.ends_with("Go Back to Before This"))).rect();
+
+        assert!(work.bottom() <= restore.top(), "the restore button is below the disclosure: {work:?}, {restore:?}");
+        assert!(restore.is_positive() && restore.left() >= 0.0 && restore.right() <= NARROW_PANE.x, "{restore:?}");
+    }
+
+    #[test]
+    fn the_confirmation_warning_leaves_room_for_send_and_stop_in_a_narrow_pane() {
+        let mut state = State::default();
+        state.settings.model = ModelChoice::Sonnet;
+        state.settings.confirmation = ConfirmationPolicy::Never;
+        state.setup.auth = Auth::SignedIn;
+        state.draft = "Draw waves".into();
+        let tokens = style();
+        let mut harness = Harness::builder().with_size(NARROW_PANE).build_ui_state(
+            |ui, state| {
+                state.composer(ui, &tokens, Some(Bridge { port: 0, launch_flags: false }));
+            },
+            state,
+        );
+        harness.run_steps(2);
+        let picker = harness.get_by_role_and_label(Role::ComboBox, "Model");
+        assert_eq!(picker.accesskit_node().value().as_deref(), Some("Sonnet"));
+        let picker = picker.rect();
+        let warning = harness.get_by_label("Runs without asking").rect();
+        let send = harness.get_by_role_and_label(Role::Button, "Send");
+        assert!(!send.accesskit_node().is_disabled());
+        let send = send.rect();
+
+        assert!(warning.bottom() <= picker.top().min(send.top()), "the warning is above the controls: {warning:?}, {picker:?}, {send:?}");
+        assert!(picker.right() <= send.left(), "the model and Send do not overlap: {picker:?}, {send:?}");
+        assert!(send.is_positive() && send.right() <= NARROW_PANE.x, "{send:?}");
+
+        harness.state_mut().turn = Turn::Running;
+        harness.run_steps(2);
+        let stop = harness.get_by_role_and_label(Role::Button, "Stop").rect();
+        assert!(stop.is_positive() && stop.left() >= picker.right() && stop.right() <= NARROW_PANE.x, "{stop:?}");
+    }
 }

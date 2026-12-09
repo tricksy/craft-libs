@@ -158,6 +158,11 @@ impl Style {
 pub trait Canvas {
     fn document_ids(&self) -> Vec<u64>;
     fn active_document(&self) -> Option<u64>;
+    /// Whether this app captures and restores canvas checkpoints.
+    /// Override this to `false` when the app does not implement snapshot capture.
+    fn supports_checkpoints(&self) -> bool {
+        true
+    }
     fn capture_snapshot(&mut self, request: &str) -> Option<u64>;
     fn delete_snapshot(&mut self, snapshot: u64);
     /// Restore the snapshot and return the active document and the new history row, if present.

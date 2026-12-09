@@ -28,6 +28,27 @@ static CREDITS: LazyLock<Credits> = LazyLock::new(|| {
 });
 
 #[trial]
+fn the_centred_and_column_about_show_a_labelled_app_icon_when_given() {
+    for layout in [AboutLayout::Centred, AboutLayout::Column] {
+        let info = INFO.clone().icon(Arc::new(egui::ColorImage::filled([8, 8], egui::Color32::BLUE)));
+        let mut with_icon = Fixture::new(move |ui| {
+            let _ = AboutDialog::new(&info, &CREDITS).layout(layout).show(ui);
+        });
+        with_icon.room(Vec2::new(1400.0, 1000.0)).idle(30);
+        let icon = with_icon.by_role(Role::IMAGE);
+        assert_eq!(icon.len(), 1, "{layout:?}: one brand image");
+        assert!(icon[0].rect.is_positive());
+        assert_eq!(with_icon.tree().name_of(icon[0].node), Some("PhotoCraft"));
+
+        let mut without_icon = Fixture::new(move |ui| {
+            let _ = AboutDialog::new(&INFO, &CREDITS).layout(layout).show(ui);
+        });
+        without_icon.room(Vec2::new(1400.0, 1000.0)).idle(30);
+        assert!(without_icon.by_role(Role::IMAGE).is_empty(), "{layout:?}: no brand image");
+    }
+}
+
+#[trial]
 fn icon_links_leave_room_for_their_visible_labels() {
     let info = AboutInfo::new("App", "An app", "1").links([
         AboutLink::new("A much longer community link", "https://example.org").icon(craft_behavior::IconId::new("globe")),

@@ -443,10 +443,8 @@ impl Shown<'_> {
         // the link row each centred across the body, the built-with line at the start edge. The app's mark, when it has
         // one, is centred above them, and "Part of" with the suite's logo, when it has one, follows the link row.
         Stack::new().gap(Gap::Section).fill_width().show(ui, |ui, _| {
-            if let Some(mark) = &info.mark {
-                Row::new().fill_width().align(RowAlign::Center).show(ui, |ui, _| {
-                    Picture::svg(mark.label.clone(), mark.source(dark)).extent(PictureSize::Thumb(ThumbSize::Small)).show(ui);
-                });
+            if info.mark.is_some() || info.icon.is_some() {
+                Row::new().fill_width().align(RowAlign::Center).show(ui, |ui, _| self.brand_mark(ui, dark, ThumbSize::Small));
             }
             Stack::new().show(ui, |ui, _| {
                 Text::new(info.blurb.clone()).show(ui);
@@ -487,6 +485,18 @@ impl Shown<'_> {
         });
     }
 
+    fn brand_mark(&self, ui: &mut Ui, dark: bool, mark_size: ThumbSize) {
+        if let Some(mark) = &self.info.mark {
+            Picture::svg(mark.label.clone(), mark.source(dark)).extent(PictureSize::Thumb(mark_size)).show(ui);
+        } else if let Some(icon) = &self.info.icon {
+            let key = Arc::as_ptr(icon).addr() as u64;
+            Picture::new(self.info.app_name.clone(), key, &|| icon.as_ref().clone())
+                .extent(PictureSize::Thumb(ThumbSize::Large))
+                .checker(false)
+                .show(ui);
+        }
+    }
+
     /// The About tab in [`AboutLayout::Column`]: every line centred, the blocks set apart by the item gap.
     fn column(&self, ui: &mut Ui, link: &RefCell<Option<String>>, dark: bool) {
         let (words, info) = (self.words, self.info);
@@ -495,10 +505,8 @@ impl Shown<'_> {
         };
         Stack::new().gap(Gap::Item).fill_width().show(ui, |ui, _| {
             Stack::new().fill_width().show(ui, |ui, _| {
-                if let Some(mark) = &info.mark {
-                    centred(ui, &mut |ui| {
-                        Picture::svg(mark.label.clone(), mark.source(dark)).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
-                    });
+                if info.mark.is_some() || info.icon.is_some() {
+                    centred(ui, &mut |ui| self.brand_mark(ui, dark, ThumbSize::Large));
                 }
                 centred(ui, &mut |ui| {
                     Text::new(info.app_name.clone()).role(TypeRole::Heading).show(ui);
