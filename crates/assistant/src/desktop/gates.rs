@@ -20,6 +20,8 @@ pub(super) struct TurnGates {
     pending_changes: BTreeMap<String, Permission>,
     needs_check: bool,
     check_requested: bool,
+    /// The requested check ran. Changes it made itself do not mean it was skipped.
+    check_ran: bool,
     pub(super) resume_check: bool,
     pub(super) reply_before_check: Option<String>,
 }
@@ -32,6 +34,7 @@ impl<A: App> AssistantState<A> {
         }
         if names_skill(item, policy.check_skill) {
             self.gates.needs_check = false;
+            self.gates.check_ran = self.gates.check_requested;
         }
     }
 
@@ -86,7 +89,9 @@ impl<A: App> AssistantState<A> {
         self.gates.pending_changes.clear();
         let Some(policy) = A::GATES.filter(|_| self.turn == Turn::Running && self.gates.needs_check) else { return false };
         if self.gates.check_requested {
-            self.gate_notice(ctx, policy.check_warning, true, None);
+            if !self.gates.check_ran {
+                self.gate_notice(ctx, policy.check_warning, true, None);
+            }
             return false;
         }
         let Some(process) = process else { return false };

@@ -359,6 +359,28 @@ fn the_check_must_follow_the_last_successful_edit() {
 }
 
 #[test]
+fn a_change_made_while_checking_does_not_report_the_check_as_not_run() {
+    let mut test = ConversationTest::<true>::start();
+    let policy = AppWithGates::GATES.unwrap();
+    test.permission("edit", None);
+    assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+    test.tool_result("edit", false, "Edited the document.", None);
+    test.finish(None);
+    assert_eq!(test.echoed(), protocol::user(policy.check_prompt));
+
+    // The check corrects what it finds, or only clears the selection to look at the result.
+    test.skill(policy.check_skill);
+    test.permission("edit", None);
+    assert_eq!(test.echoed()["response"]["response"]["behavior"], "allow");
+    test.tool_result("edit", false, "Edited the document again.", None);
+    test.finish(None);
+    assert!(test.state.turn == Turn::Idle);
+    assert_eq!(test.notices(policy.check_notice), 1);
+    assert_eq!(test.notices(policy.check_warning), 0);
+    test.assert_no_more_messages();
+}
+
+#[test]
 fn later_check_or_denied_edit_needs_no_automatic_message() {
     let mut test = ConversationTest::<true>::start();
     test.permission("edit", None);

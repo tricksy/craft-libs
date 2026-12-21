@@ -809,6 +809,9 @@ impl<A: App> AssistantState<A> {
         if let Some(error) = error.filter(|error| !(stopped && protocol::interruption_note(error))) {
             self.error(ctx, if error.is_empty() { (A::TEXT.translate)("Claude Code reported an error.").to_string() } else { error });
         }
+        if stopped {
+            self.add(ctx, protocol::Item::Notice { text: (A::TEXT.translate)("Stopped.").to_owned(), warning: false, sent_prompt: None });
+        }
         if resume_failed {
             self.resume_failed(ctx);
             self.restart_process = true;
@@ -1324,6 +1327,9 @@ mod tests {
         state.event(&ctx, Event::Result { session_id: None, reply: None, error: Some("[ede_diagnostic] result_type=user".into()) }, None);
         assert!(state.turn != Turn::Stopping, "the turn ends");
         assert!(!state.conversation.items.iter().any(|item| matches!(item, protocol::Item::Error { .. })));
+        let stopped =
+            state.conversation.items.iter().filter(|item| matches!(item, protocol::Item::Notice { text, warning: false, .. } if text == "Stopped."));
+        assert_eq!(stopped.count(), 1, "the person can see that the work was stopped");
 
         for turn in [Turn::Running, Turn::Stopping] {
             let mut state = AssistantState { turn, ..AssistantState::default() };

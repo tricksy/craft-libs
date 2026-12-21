@@ -136,14 +136,19 @@ impl<A: App> AssistantState<A> {
                             let ready = bridge.is_some() && self.setup.ready() && !self.draft.trim().is_empty();
                             let variant = if ready { Variant::PRIMARY } else { Variant::SECONDARY };
                             let send = Button::new(tokens.translate("Send")).variant(variant).enabled(ready).show(ui);
+                            // Stopping while a model is chosen puts Send back in place of Stop: the same rule applies.
                             if ready
-                                && (send.clicked() || field.submitted)
+                                && (send.clicks == 1 || field.submitted)
                                 && let Some(bridge) = bridge
                             {
                                 self.send(ui.ctx(), bridge);
                             }
-                        } else if Button::new(tokens.translate("Stop")).enabled(matches!(self.turn, Turn::Classifying | Turn::Running)).show(ui).clicked() {
-                            self.stop(ui.ctx());
+                        } else {
+                            let stop = Button::new(tokens.translate("Stop")).enabled(matches!(self.turn, Turn::Classifying | Turn::Running)).show(ui);
+                            // Stop takes the place of Send, so the rest of a double click on Send lands here.
+                            if stop.clicks == 1 {
+                                self.stop(ui.ctx());
+                            }
                         }
                     },
                 );
@@ -924,6 +929,8 @@ mod tests {
 
     use super::super::Checkpoint;
     use super::super::fixtures::{State, style};
+    #[cfg(unix)]
+    use super::super::process::Process;
     use super::super::setup::Auth;
     use super::{Bridge, ConfirmationPolicy, Item, Model, ModelChoice, Turn};
 
@@ -985,5 +992,54 @@ mod tests {
         harness.run_steps(2);
         let stop = harness.get_by_role_and_label(Role::Button, "Stop").rect();
         assert!(stop.is_positive() && stop.left() >= picker.right() && stop.right() <= NARROW_PANE.x, "{stop:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_double_click_on_send_or_stop_does_not_press_the_button_that_replaces_it() {
+        let mut state = State::default();
+        state.settings.model = ModelChoice::Sonnet;
+        state.setup.auth = Auth::SignedIn;
+        state.draft = "Draw waves".into();
+        state.process = Some(Process::echo(&egui::Context::default()).unwrap());
+        let tokens = style();
+        let mut harness = Harness::builder().with_size(NARROW_PANE).with_step_dt(0.02).build_ui_state(
+            |ui, state| {
+                // As in the pane, the buttons stay in place when the status line above them comes and goes.
+                egui::Panel::bottom("composer").show(ui, |ui| state.composer(ui, &tokens, Some(Bridge { port: 0, launch_flags: false })));
+            },
+            state,
+        );
+        craft_ui::install(&harness.ctx, craft_ui::testing::install_spec()).unwrap();
+        harness.run_steps(2);
+        let at = harness.get_by_role_and_label(Role::Button, "Send").rect().center();
+        let click = |harness: &mut Harness<'_, State>| {
+            harness.hover_at(at);
+            harness.step();
+            for pressed in [true, false] {
+                harness.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+                harness.step();
+            }
+        };
+        click(&mut harness);
+        assert!(harness.state().turn == Turn::Running, "the first click sends");
+        click(&mut harness);
+        assert!(harness.state().turn == Turn::Running, "the second click of a double click does not reach Stop");
+
+        // A separate click still stops the work.
+        harness.run_steps(40);
+        click(&mut harness);
+        assert!(harness.state().turn == Turn::Stopping);
+
+        // The rest of a double click on Stop does not send the draft again.
+        let state = harness.state_mut();
+        state.turn = Turn::Classifying;
+        state.draft = "Draw waves".into();
+        harness.run_steps(40);
+        click(&mut harness);
+        assert!(harness.state().turn == Turn::Idle, "the first click stops choosing a model");
+        harness.run_steps(2);
+        click(&mut harness);
+        assert!(harness.state().turn == Turn::Idle, "the second click does not reach Send");
     }
 }
