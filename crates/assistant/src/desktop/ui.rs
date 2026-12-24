@@ -1,5 +1,6 @@
 //! Native panel controls and transcript rendering.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use super::host::{App, Style, fmt};
 use super::markdown;
 use super::process::Redactions;
 use super::protocol::{Answers, Decision, Item, Model, Permission, Question, QuestionStatus};
+use super::question::option_caption;
 use super::settings::{ConfirmationPolicy, ModelChoice};
 use super::store::Conversation;
 use super::{AssistantState, Bridge, Pending, PendingRequest, Reply, Restore, Turn, WorkArrival};
@@ -888,9 +890,24 @@ fn first_line(tokens: &Style, text: &str) -> String {
     if line.chars().nth(80).is_some() { line.chars().take(79).chain(std::iter::once('…')).collect() } else { line.to_owned() }
 }
 
+fn answer_caption<'a>(answer: &'a str, question: &Question, recommendation: &str) -> Cow<'a, str> {
+    let caption = |part| {
+        if question.options.iter().any(|option| option.label == part) {
+            option_caption(part, recommendation)
+        } else {
+            Cow::Borrowed(part)
+        }
+    };
+    if question.options.iter().any(|option| option.label == answer) || !question.multi_select {
+        return caption(answer);
+    }
+    Cow::Owned(answer.split(", ").map(caption).collect::<Vec<_>>().join(", "))
+}
+
 fn answered_question(ui: &mut Ui, tokens: &Style, questions: &[Question], answers: Option<&Answers>, status: QuestionStatus) {
     let ok = symbol(ui, '✓', '+');
     let no_answer = symbol(ui, '–', '-');
+    let recommendation = tokens.translate("(Recommended)");
     let (mark, color, fallback) = match status {
         QuestionStatus::Responded => (ok, tokens.success, tokens.translate("Left to the assistant")),
         QuestionStatus::NotAnswered => (no_answer, tokens.text_faint, tokens.translate("Not answered")),
@@ -900,7 +917,8 @@ fn answered_question(ui: &mut Ui, tokens: &Style, questions: &[Question], answer
         ui.spacing_mut().item_spacing.y *= 0.5;
         for (index, question) in questions.iter().enumerate() {
             let answer = answers.and_then(|answers| answers.get(&question.question)).map(String::as_str);
-            let label = format!("{}: {}", question.header, answer.unwrap_or(fallback));
+            let caption = answer.map_or(Cow::Borrowed(fallback), |answer| answer_caption(answer, question, recommendation));
+            let label = format!("{}: {}", question.header, caption);
             if disclosure(ui, tokens, ui.scope_id().with(("question", index)), &label, Look::Row(Mark::Glyph(mark, color))) {
                 details_box(ui, tokens, |ui| {
                     title(ui, tokens, &question.question);
@@ -908,10 +926,11 @@ fn answered_question(ui: &mut Ui, tokens: &Style, questions: &[Question], answer
                         let chosen = answer.is_some_and(|answer| {
                             answer == option.label || (question.multi_select && answer.split(", ").any(|choice| choice == option.label))
                         });
+                        let caption = option_caption(&option.label, recommendation);
                         if chosen {
-                            details(ui, tokens, &format!("{ok} {}", option.label), false);
+                            details(ui, tokens, &format!("{ok} {caption}"), false);
                         } else {
-                            details(ui, tokens, &option.label, false);
+                            details(ui, tokens, &caption, false);
                         }
                         option_note(ui, tokens, &option.description);
                     }
