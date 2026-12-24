@@ -20,6 +20,12 @@ pub const MAX_RESPONSE_BYTES: usize = 8 << 20;
 /// UI screenshot reply doesn't apply it; [`crate::screenshot::MAX_IMAGE_BYTES`] bounds that.
 pub const MAX_PNG_BYTES: usize = 5 << 20;
 
+/// Set on the stdio studio bridge launched by the assistant pane.
+pub const ASSISTANT_BRIDGE_ENV: &str = "CRAFT_ASSISTANT_BRIDGE";
+
+/// Wire metadata on authenticated requests from that bridge.
+pub const ASSISTANT_BRIDGE_ORIGIN: &str = "assistant";
+
 /// One parsed request line.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
