@@ -41,6 +41,7 @@ impl std::error::Error for ConnectError {}
 
 /// One authenticated connection.
 pub struct ControlClient {
+    assistant: bool,
     stream: std::net::TcpStream,
     broken: bool,
     reader: BufReader<std::net::TcpStream>,
@@ -48,6 +49,11 @@ pub struct ControlClient {
 }
 
 impl ControlClient {
+    /// Identify requests from the built-in assistant on an authenticated agent link.
+    pub fn mark_assistant(&mut self) {
+        self.assistant = true;
+    }
+
     /// True after a transport failure closed the connection; an error reply leaves it false. A
     /// caller tells a lost connection from a refused request and never replays a mutation.
     pub fn is_broken(&self) -> bool {
@@ -92,7 +98,7 @@ impl ControlClient {
         stream.set_read_timeout(Some(CALL_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         let reader = BufReader::new(stream.try_clone()?);
-        Ok(Self { stream, broken: false, reader, next_id: 2 })
+        Ok(Self { stream, broken: false, reader, next_id: 2, assistant: false })
     }
 
     /// Sends the sign-in and reads its answer. A server that refuses the connection at once (over its connection
@@ -197,7 +203,11 @@ impl ControlClient {
 
     fn round_trip(&mut self, id: u64, method: &str, params: Value, cancelled: Option<&dyn Fn() -> bool>) -> Result<Value, Failure> {
         let io = |e: std::io::Error| Failure::Io(e.to_string());
-        writeln!(self.stream, "{}", json!({"id": id, "method": method, "params": params})).map_err(io)?;
+        let mut request = json!({"id": id, "method": method, "params": params});
+        if self.assistant {
+            request["origin"] = json!(crate::ASSISTANT_BRIDGE_ORIGIN);
+        }
+        writeln!(self.stream, "{request}").map_err(io)?;
         self.stream.flush().map_err(io)?;
         self.read_reply(id, cancelled)
     }
