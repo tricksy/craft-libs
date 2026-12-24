@@ -1,5 +1,7 @@
 //! Question-card choices in their original order and the corresponding keyboard controls.
 
+use std::borrow::Cow;
+
 use craft_theme::Variant;
 use craft_ui::buttons::Button;
 use craft_ui::contract::{Bind, Props as _, Show as _, Sizing};
@@ -102,12 +104,22 @@ impl Choice {
     }
 }
 
+pub(super) fn option_caption<'a>(label: &'a str, recommendation: &str) -> Cow<'a, str> {
+    const ENGLISH: &str = "(Recommended)";
+    if recommendation != ENGLISH && let Some(choice) = label.strip_suffix(ENGLISH) {
+        return Cow::Owned(format!("{}{recommendation}", choice.trim_end()));
+    }
+    Cow::Borrowed(label)
+}
+
 fn question(ui: &mut Ui, tokens: &Style, prompt: &Question, choice: &mut Choice, should_focus: bool) -> bool {
     dim(ui, tokens, &prompt.header);
     title(ui, tokens, &prompt.question);
     let mut focused = false;
+    let recommendation = tokens.translate("(Recommended)");
     for (index, option) in prompt.options.iter().enumerate() {
-        let response = option_control(ui, prompt.multi_select, &mut choice.selected[index], &option.label);
+        let caption = option_caption(&option.label, recommendation);
+        let response = option_control(ui, prompt.multi_select, &mut choice.selected[index], &caption);
         if !prompt.multi_select && response.clicked() {
             choice.select_only(Some(index));
         }
@@ -172,5 +184,18 @@ mod tests {
         let question = Question { question: "Which colors?".to_owned(), header: "Palette".to_owned(), options, multi_select: true };
         let choice = Choice { selected: vec![true, false, true], ..Choice::default() };
         assert_eq!(choice.answer(&question).as_deref(), Some("Blue, Orange"));
+    }
+}
+
+#[cfg(test)]
+mod localization_tests {
+    use super::option_caption;
+
+    #[test]
+    fn recommendation_suffix_follows_the_interface_language() {
+        assert_eq!(option_caption("冒険のフィールド (Recommended)", "（おすすめ）"), "冒険のフィールド（おすすめ）");
+        assert_eq!(option_caption("Adventure (Recommended)", "(Recommended)"), "Adventure (Recommended)");
+        assert_eq!(option_caption("冒険のフィールド（おすすめ）", "（おすすめ）"), "冒険のフィールド（おすすめ）");
+        assert_eq!(option_caption("Read (Recommended) first", "（おすすめ）"), "Read (Recommended) first");
     }
 }
